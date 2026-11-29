@@ -1,0 +1,608 @@
+"""Detection logic: byte patterns, API names, constants and artifact strings."""
+
+from __future__ import annotations
+
+import bisect
+import re
+from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+
+from .models import ApiRef, Detection, DetectionType, Immediate, Rule, StringRef
+from .names import is_identifier, normalize_api_name
+from .patterns import (
+    AnchorSpec,
+    BytePatternSpec,
+    ConstantSpec,
+    StringSpec,
+    parse_api_pattern,
+    parse_constant_pattern,
+    parse_instruction_pattern,
+    parse_string_pattern,
+)
+
+DEFAULT_MAX_MATCHES_PER_RULE = 10_000
+RAW_MATCH_LIMIT = 100_000
+MAX_DETAIL_BYTES = 24
+MAX_STRING_CHARS = 4096
+MAX_EXTRACTED_STRINGS = 200_000
+MIN_SUBSTRING_LENGTH = 6
+CHAIN_SEARCH_BUDGET = 4096
+
+MATCH_EXACT = "exact"
+MATCH_CASE_INSENSITIVE = "case-insensitive"
+MATCH_SUBSTRING = "substring"
+_MATCH_FACTORS = {MATCH_EXACT: 1.0, MATCH_CASE_INSENSITIVE: 0.9, MATCH_SUBSTRING: 0.6}
+# How much an API reference of each kind says about actual use of the API.
+_KIND_FACTORS = {"call": 1.0, "import": 0.95, "symbol": 0.85, "string": 0.7}
+
+_API = DetectionType.API_CALL.value
+_INS = DetectionType.INSTRUCTION.value
+_CON = DetectionType.CONSTANT.value
+_STR = DetectionType.STRING.value
+
+
+def _as_bytes(data: object) -> bytes:
+    if isinstance(data, bytes):
+        return data
+    if isinstance(data, (bytearray, memoryview)):
+        return bytes(data)
+    raise TypeError("data must be bytes, bytearray or memoryview")
+
+
+def _check_base(base: object) -> int:
+    if isinstance(base, bool) or not isinstance(base, int) or base < 0:
+        raise ValueError("base must be a non-negative integer")
+    return base
+
+
+def hex_preview(data: bytes, limit: int = MAX_DETAIL_BYTES) -> str:
+    """``0F 31`` style rendering of ``data`` (cut after ``limit`` bytes)."""
+    text = " ".join("%02X" % value for value in data[:limit])
+    if len(data) > limit:
+        text += " ..."
+    return text
+
+
+def printable(text: str, limit: int = 80) -> str:
+    """Escape non-printable characters and cut ``text`` to ``limit`` characters."""
+    out = []
+    for char in text[:limit]:
+        code = ord(char)
+        if char.isprintable():
+            out.append(char)
+        elif code < 0x100:
+            out.append("\\x%02x" % code)
+        elif code < 0x10000:
+            out.append("\\u%04x" % code)
+        else:
+            out.append("\\U%08x" % code)
+    result = "".join(out)
+    if len(text) > limit:
+        result += "..."
+    return result
+
+
+# --------------------------------------------------------------------------
+# Byte patterns
+# --------------------------------------------------------------------------
+class BytePatternMatcher:
+    """Scans raw bytes for the hex patterns of ``INSTRUCTION`` rules.
+
+    ``scan`` returns one detection per non-overlapping match and rule.  When an
+    ``accept`` callback is given it receives the virtual address of each match
+    and can veto it (used to require instruction alignment).
+    """
+
+    def __init__(self, rules: Iterable[Rule], max_matches_per_rule: int = DEFAULT_MAX_MATCHES_PER_RULE) -> None:
+        if isinstance(max_matches_per_rule, bool) or not isinstance(max_matches_per_rule, int) or max_matches_per_rule < 1:
+            raise ValueError("max_matches_per_rule must be a positive integer")
+        self.max_matches_per_rule = max_matches_per_rule
+        self._entries: List[Tuple[Rule, List[BytePatternSpec]]] = []
+        for rule in rules:
+            if rule.detection_type == _INS:
+                self._entries.append((rule, [parse_instruction_pattern(p) for p in rule.patterns]))
+
+    @property
+    def rules(self) -> List[Rule]:
+        return [rule for rule, _specs in self._entries]
+
+    @property
+    def max_span(self) -> int:
+        """Longest byte span any pattern can match (0 without rules)."""
+        spans = [spec.pattern.max_length for _rule, specs in self._entries for spec in specs]
+        return max(spans) if spans else 0
+
+    def scan(
+        self,
+        data: object,
+        base: int = 0,
+        accept: Optional[Callable[[int], bool]] = None,
+    ) -> List[Detection]:
+        buffer = _as_bytes(data)
+        base = _check_base(base)
+        results: List[Detection] = []
+        for rule, specs in self._entries:
+            spans: List[Tuple[int, int, int, BytePatternSpec]] = []
+            for order, spec in enumerate(specs):
+                for start, end in spec.pattern.finditer(buffer, RAW_MATCH_LIMIT):
+                    if accept is not None and not accept(base + start):
+                        continue
+                    spans.append((start, order, end, spec))
+            if not spans:
+                continue
+            spans.sort(key=lambda item: (item[0], item[1]))
+            last_end = -1
+            emitted = 0
+            for start, _order, end, spec in spans:
+                if start < last_end:
+                    continue
+                last_end = end
+                confidence = rule.confidence if spec.confidence is None else spec.confidence
+                detail = "bytes " + hex_preview(buffer[start:end]) + " match " + spec.pattern.text
+                results.append(Detection(base + start, rule, detail, confidence, "bytes"))
+                emitted += 1
+                if emitted >= self.max_matches_per_rule:
+                    break
+        return results
+
+    def find_offsets(
+        self,
+        data: object,
+        base: int = 0,
+        accept: Optional[Callable[[int], bool]] = None,
+    ) -> Dict[str, List[int]]:
+        """Rule id -> sorted match offsets (``base``-relative addresses), from :meth:`scan`."""
+        found: Dict[str, List[int]] = {}
+        for detection in self.scan(data, base, accept):
+            found.setdefault(detection.rule.id, []).append(detection.offset)
+        return {rule_id: sorted(offsets) for rule_id, offsets in found.items()}
+
+
+# --------------------------------------------------------------------------
+# API names
+# --------------------------------------------------------------------------
+class ApiNameMatcher:
+    """Matches API/symbol names against ``API_CALL`` rules.
+
+    Names are normalised first (module qualifiers, ``__imp_``/``j_``
+    prefixes, ``@N`` suffixes are removed).  A name matches a pattern exactly,
+    case-insensitively, or - if enabled and the pattern is at least six
+    characters long - when the pattern is a case-insensitive substring of the
+    name.  ``string`` references only use exact and case-insensitive matching.
+
+    ``match`` also removes redundant evidence: import/symbol references are
+    dropped when call sites of the same API were found, and string references
+    are dropped when the API is imported or called.
+    """
+
+    def __init__(
+        self,
+        rules: Iterable[Rule],
+        allow_substring: bool = True,
+        min_substring_length: int = MIN_SUBSTRING_LENGTH,
+    ) -> None:
+        self.allow_substring = bool(allow_substring)
+        self.min_substring_length = max(1, int(min_substring_length))
+        self._rules: List[Rule] = []
+        self._exact: Dict[str, List[Tuple[Rule, str]]] = {}
+        self._folded: Dict[str, List[Tuple[Rule, str]]] = {}
+        self._substrings: List[Tuple[Rule, str, str]] = []
+        for rule in rules:
+            if rule.detection_type != _API:
+                continue
+            self._rules.append(rule)
+            for raw in rule.patterns:
+                pattern = parse_api_pattern(raw)
+                normalized = normalize_api_name(pattern) or pattern
+                self._exact.setdefault(normalized, []).append((rule, pattern))
+                self._folded.setdefault(normalized.lower(), []).append((rule, pattern))
+                if len(normalized) >= self.min_substring_length:
+                    self._substrings.append((rule, pattern, normalized.lower()))
+
+    @property
+    def rules(self) -> List[Rule]:
+        return list(self._rules)
+
+    def classify(self, name: str, allow_substring: Optional[bool] = None) -> List[Tuple[Rule, str, str]]:
+        """Return ``(rule, pattern, match_kind)`` for every rule matching ``name``."""
+        normalized = normalize_api_name(name)
+        if not normalized:
+            return []
+        use_substring = self.allow_substring if allow_substring is None else allow_substring
+        found: Dict[str, Tuple[Rule, str, str]] = {}
+        for rule, pattern in self._exact.get(normalized, ()):
+            found.setdefault(rule.id, (rule, pattern, MATCH_EXACT))
+        folded = normalized.lower()
+        for rule, pattern in self._folded.get(folded, ()):
+            found.setdefault(rule.id, (rule, pattern, MATCH_CASE_INSENSITIVE))
+        if use_substring:
+            for rule, pattern, needle in self._substrings:
+                if rule.id not in found and needle in folded:
+                    found[rule.id] = (rule, pattern, MATCH_SUBSTRING)
+        return list(found.values())
+
+    def matches(self, name: str) -> bool:
+        return bool(self.classify(name))
+
+    def match(self, refs: Iterable[ApiRef]) -> List[Detection]:
+        entries: List[Tuple[ApiRef, Rule, str, str, Tuple[str, str]]] = []
+        for ref in refs:
+            if not isinstance(ref, ApiRef):
+                raise TypeError("expected ApiRef, got " + type(ref).__name__)
+            allow_substring = False if ref.kind == "string" else None
+            for rule, pattern, how in self.classify(ref.name, allow_substring):
+                key = (rule.id, normalize_api_name(ref.name).lower())
+                entries.append((ref, rule, pattern, how, key))
+        called = {key for ref, _r, _p, _h, key in entries if ref.kind == "call"}
+        resolved = {key for ref, _r, _p, _h, key in entries if ref.kind != "string"}
+        results: List[Detection] = []
+        seen: Set[Tuple[str, int]] = set()
+        for ref, rule, pattern, how, key in entries:
+            if ref.kind in ("import", "symbol") and key in called:
+                continue
+            if ref.kind == "string" and key in resolved:
+                continue
+            marker = (rule.id, ref.offset)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            confidence = rule.confidence * _MATCH_FACTORS[how] * _KIND_FACTORS[ref.kind]
+            results.append(Detection(ref.offset, rule, _api_detail(ref, pattern, how), confidence, ref.kind))
+        return results
+
+
+def _api_detail(ref: ApiRef, pattern: str, how: str) -> str:
+    name = printable(ref.name, 80)
+    if ref.kind == "call":
+        text = "call to " + name
+    elif ref.kind == "import":
+        text = "imports " + name
+    elif ref.kind == "symbol":
+        text = "symbol " + name
+    else:
+        text = 'string "' + name + '" names this API'
+    if how == MATCH_CASE_INSENSITIVE:
+        text += " (case-insensitive match of " + pattern + ")"
+    elif how == MATCH_SUBSTRING:
+        text += " (contains " + pattern + ")"
+    return text
+
+
+# --------------------------------------------------------------------------
+# Constants
+# --------------------------------------------------------------------------
+class _ImmediateIndex:
+    """Immediates grouped by value and sorted by offset, for windowed lookups."""
+
+    def __init__(self, immediates: Iterable[Immediate]) -> None:
+        grouped: Dict[int, Set[Immediate]] = {}
+        for immediate in immediates:
+            if not isinstance(immediate, Immediate):
+                raise TypeError("expected Immediate, got " + type(immediate).__name__)
+            grouped.setdefault(immediate.value, set()).add(immediate)
+        self._items: Dict[int, List[Immediate]] = {}
+        self._offsets: Dict[int, List[int]] = {}
+        for value, items in grouped.items():
+            ordered = sorted(
+                items, key=lambda i: (i.offset, i.memory, i.segment or "", i.mnemonic, i.base or "", i.dest or "")
+            )
+            self._items[value] = ordered
+            self._offsets[value] = [i.offset for i in ordered]
+
+    def with_value(self, value: int) -> List[Immediate]:
+        return self._items.get(value, [])
+
+    def find_chain(
+        self,
+        anchors: Sequence[AnchorSpec],
+        target: Immediate,
+        window: int,
+        same_register: bool = False,
+    ) -> Optional[List[Immediate]]:
+        """Find immediates matching ``anchors`` in order, each <= ``window`` bytes before the next.
+
+        With ``same_register`` every element must use the register written by
+        the element before it (see :func:`registers_linked`).
+        """
+        budget = [CHAIN_SEARCH_BUDGET]
+
+        def search(level: int, following: Immediate) -> Optional[List[Immediate]]:
+            spec = anchors[level]
+            items = self._items.get(spec.value)
+            if not items:
+                return None
+            offsets = self._offsets[spec.value]
+            low = bisect.bisect_left(offsets, following.offset - window)
+            # Anchors may share the instruction of the element that follows them
+            # (``test byte [eax+0x68], 0x70``), but an element is never its own anchor.
+            high = bisect.bisect_right(offsets, following.offset)
+            for index in range(high - 1, low - 1, -1):
+                budget[0] -= 1
+                if budget[0] < 0:
+                    return None
+                candidate = items[index]
+                if candidate == following or not spec.accepts(candidate):
+                    continue
+                if same_register and not registers_linked(candidate, following):
+                    continue
+                if level == 0:
+                    return [candidate]
+                prefix = search(level - 1, candidate)
+                if prefix is not None:
+                    return prefix + [candidate]
+            return None
+
+        return search(len(anchors) - 1, target)
+
+
+def registers_linked(previous: Immediate, current: Immediate) -> bool:
+    """True if ``current`` uses the register that ``previous`` wrote.
+
+    A displacement uses its memory base register, a plain immediate the
+    instruction's destination register (``and eax, 0x70`` after
+    ``mov eax, [eax+0x68]``).  Unknown registers (``None``) do not reject.
+    """
+    produced = previous.dest
+    used = current.base if current.memory else current.dest
+    if produced is None or used is None:
+        return True
+    return produced == used
+
+
+def describe_immediate(immediate: Immediate, with_address: bool = True) -> str:
+    if immediate.memory:
+        if immediate.segment:
+            text = "%s:[%#x]" % (immediate.segment, immediate.value)
+        else:
+            text = "[+%#x]" % immediate.value
+    else:
+        text = "%#x" % immediate.value
+    if immediate.mnemonic:
+        text += " (" + immediate.mnemonic + ")"
+    if with_address:
+        text += " at %#x" % immediate.offset
+    return text
+
+
+class ConstantMatcher:
+    """Matches instruction immediates/displacements against ``CONSTANT`` rules.
+
+    Context constraints (``after`` chains, ``near_api`` calls) are checked
+    against the other immediates and the ``call`` API references.  Evidence is
+    reported once per rule and context: two values relying on the same nearest
+    anchor or the same call site produce a single detection.
+    """
+
+    def __init__(self, rules: Iterable[Rule]) -> None:
+        self._entries: List[Tuple[Rule, List[Tuple[ConstantSpec, FrozenSet[str]]]]] = []
+        for rule in rules:
+            if rule.detection_type != _CON:
+                continue
+            specs = []
+            for raw in rule.patterns:
+                spec = parse_constant_pattern(raw)
+                near = frozenset(normalize_api_name(name).lower() for name in spec.near_api)
+                specs.append((spec, near))
+            self._entries.append((rule, specs))
+
+    @property
+    def rules(self) -> List[Rule]:
+        return [rule for rule, _specs in self._entries]
+
+    def match(self, immediates: Iterable[Immediate], api_refs: Iterable[ApiRef] = ()) -> List[Detection]:
+        index = _ImmediateIndex(immediates)
+        calls = sorted(
+            (
+                (ref.offset, normalize_api_name(ref.name).lower(), ref.name)
+                for ref in api_refs
+                if isinstance(ref, ApiRef) and ref.kind == "call" and ref.name
+            ),
+            key=lambda item: (item[0], item[1]),
+        )
+        call_offsets = [item[0] for item in calls]
+        results: List[Detection] = []
+        for rule, specs in self._entries:
+            used_offsets: Set[int] = set()
+            used_contexts: Set[Tuple[str, int]] = set()
+            for spec, near in specs:
+                for immediate in index.with_value(spec.value):
+                    if immediate.offset in used_offsets or not spec.anchor.accepts(immediate):
+                        continue
+                    notes: List[str] = []
+                    contexts: List[Tuple[str, int]] = []
+                    if spec.after:
+                        chain = index.find_chain(spec.after, immediate, spec.window, spec.same_register)
+                        if chain is None:
+                            continue
+                        contexts.append(("anchor", chain[-1].offset))
+                        notes.append("after " + ", ".join(describe_immediate(item) for item in chain))
+                    if near:
+                        call = _find_call(calls, call_offsets, near, immediate.offset, spec.window)
+                        if call is None:
+                            continue
+                        contexts.append(("call", call[0]))
+                        notes.append(
+                            "%d bytes before call to %s at %#x"
+                            % (call[0] - immediate.offset, printable(call[2], 60), call[0])
+                        )
+                    if any(context in used_contexts for context in contexts):
+                        continue
+                    used_contexts.update(contexts)
+                    used_offsets.add(immediate.offset)
+                    detail = describe_immediate(immediate, with_address=False)
+                    if notes:
+                        detail += " " + "; ".join(notes)
+                    confidence = rule.confidence if spec.confidence is None else spec.confidence
+                    results.append(Detection(immediate.offset, rule, detail, confidence, "immediate"))
+        return results
+
+
+def _find_call(
+    calls: Sequence[Tuple[int, str, str]],
+    call_offsets: Sequence[int],
+    names: FrozenSet[str],
+    offset: int,
+    window: int,
+) -> Optional[Tuple[int, str, str]]:
+    low = bisect.bisect_right(call_offsets, offset)
+    high = bisect.bisect_right(call_offsets, offset + window)
+    for index in range(low, high):
+        if calls[index][1] in names:
+            return calls[index]
+    return None
+
+
+# --------------------------------------------------------------------------
+# Strings
+# --------------------------------------------------------------------------
+_STRING_REGEX_CACHE: Dict[int, Tuple["re.Pattern[bytes]", "re.Pattern[bytes]"]] = {}
+
+
+def _string_regexes(min_length: int) -> Tuple["re.Pattern[bytes]", "re.Pattern[bytes]"]:
+    cached = _STRING_REGEX_CACHE.get(min_length)
+    if cached is None:
+        ascii_re = re.compile(rb"[\x20-\x7e\t]{%d,}" % min_length)
+        utf16_re = re.compile(rb"(?:[\x20-\x7e\t]\x00){%d,}" % min_length)
+        cached = (ascii_re, utf16_re)
+        _STRING_REGEX_CACHE[min_length] = cached
+    return cached
+
+
+def extract_strings(
+    data: object,
+    base: int = 0,
+    min_length: int = 4,
+    max_strings: int = MAX_EXTRACTED_STRINGS,
+    max_length: int = MAX_STRING_CHARS,
+) -> List[StringRef]:
+    """Extract printable ASCII and UTF-16LE strings of at least ``min_length`` characters."""
+    buffer = _as_bytes(data)
+    base = _check_base(base)
+    if isinstance(min_length, bool) or not isinstance(min_length, int) or not 1 <= min_length <= 256:
+        raise ValueError("min_length must be an integer from 1 to 256")
+    if isinstance(max_strings, bool) or not isinstance(max_strings, int) or max_strings < 0:
+        raise ValueError("max_strings must be a non-negative integer")
+    if isinstance(max_length, bool) or not isinstance(max_length, int) or max_length < 1:
+        raise ValueError("max_length must be a positive integer")
+    if max_strings == 0:
+        return []
+    ascii_re, utf16_re = _string_regexes(min_length)
+    narrow: List[StringRef] = []
+    narrow_starts: List[int] = []
+    narrow_ends: List[int] = []
+    for found in ascii_re.finditer(buffer):
+        start, end = found.span()
+        text = buffer[start : min(end, start + max_length)].decode("ascii")
+        narrow.append(StringRef(base + start, text, "ascii"))
+        narrow_starts.append(start)
+        narrow_ends.append(end)
+        if len(narrow) >= max_strings:
+            break
+    wide: List[StringRef] = []
+    for found in utf16_re.finditer(buffer):
+        start, end = found.span()
+        # "abc.exe\0" followed by a UTF-16 string makes the last ASCII character
+        # look like the first UTF-16 one; skip characters inside an ASCII string.
+        slot = bisect.bisect_right(narrow_starts, start) - 1
+        if slot >= 0 and start < narrow_ends[slot]:
+            while start < narrow_ends[slot]:
+                start += 2
+            if (end - start) // 2 < min_length:
+                continue
+        text = buffer[start : min(end, start + 2 * max_length)].decode("utf-16-le")
+        wide.append(StringRef(base + start, text, "utf-16"))
+        if len(wide) >= max_strings:
+            break
+    merged = sorted(narrow + wide, key=lambda ref: (ref.offset, ref.encoding))
+    return merged[:max_strings]
+
+
+def api_refs_from_strings(strings: Iterable[StringRef]) -> List[ApiRef]:
+    """Turn identifier-like strings into ``string`` API references."""
+    return [ApiRef(ref.offset, ref.value, "string") for ref in strings if is_identifier(ref.value)]
+
+
+def _word_bounded(haystack: str, index: int, length: int) -> bool:
+    before = haystack[index - 1] if index > 0 else ""
+    after_index = index + length
+    after = haystack[after_index] if after_index < len(haystack) else ""
+    return not (before and before.isalnum()) and not (after and after.isalnum())
+
+
+def find_artifact(spec: StringSpec, value: str, folded: Optional[str] = None) -> int:
+    """Index of the first acceptable match of ``spec`` in ``value`` or -1."""
+    if folded is None:
+        folded = value.lower()
+    if spec.exclude and any(phrase in folded for phrase in spec.exclude):
+        return -1
+    haystack = value if spec.case_sensitive else folded
+    needle = spec.needle
+    start = 0
+    while True:
+        index = haystack.find(needle, start)
+        if index < 0:
+            return -1
+        if not spec.word or _word_bounded(haystack, index, len(needle)):
+            return index
+        start = index + 1
+
+
+def _string_detail(value: str, folded: str, index: int, spec: StringSpec) -> str:
+    source = value if len(value) == len(folded) else folded
+    start = max(0, index - 24)
+    end = min(len(source), index + len(spec.text) + 40)
+    snippet = ("..." if start > 0 else "") + printable(source[start:end], 120) + ("..." if end < len(source) else "")
+    return 'string "' + snippet + '" contains "' + printable(spec.text, 60) + '"'
+
+
+class StringArtifactMatcher:
+    """Finds VM/sandbox artifact strings (``STRING`` rules), case-insensitively by default."""
+
+    def __init__(self, rules: Iterable[Rule], max_string_length: int = MAX_STRING_CHARS) -> None:
+        if isinstance(max_string_length, bool) or not isinstance(max_string_length, int) or max_string_length < 1:
+            raise ValueError("max_string_length must be a positive integer")
+        self.max_string_length = max_string_length
+        self._entries: List[Tuple[Rule, List[StringSpec]]] = []
+        for rule in rules:
+            if rule.detection_type == _STR:
+                self._entries.append((rule, [parse_string_pattern(p) for p in rule.patterns]))
+        # One regex per case mode rejects strings that cannot match any rule in a single
+        # C-level pass; most strings in a binary contain none of the artifact texts.
+        folded = sorted({s.needle for _r, specs in self._entries for s in specs if not s.case_sensitive})
+        exact = sorted({s.text for _r, specs in self._entries for s in specs if s.case_sensitive})
+        self._prefilter_folded = re.compile("|".join(map(re.escape, folded))) if folded else None
+        self._prefilter_exact = re.compile("|".join(map(re.escape, exact))) if exact else None
+
+    def _may_match(self, value: str, folded: str) -> bool:
+        if self._prefilter_folded is not None and self._prefilter_folded.search(folded):
+            return True
+        return self._prefilter_exact is not None and self._prefilter_exact.search(value) is not None
+
+    @property
+    def rules(self) -> List[Rule]:
+        return [rule for rule, _specs in self._entries]
+
+    def match_strings(self, strings: Iterable[StringRef]) -> List[Detection]:
+        results: List[Detection] = []
+        for ref in strings:
+            if not isinstance(ref, StringRef):
+                raise TypeError("expected StringRef, got " + type(ref).__name__)
+            value = ref.value[: self.max_string_length]
+            if not value:
+                continue
+            folded = value.lower()
+            if not self._may_match(value, folded):
+                continue
+            for rule, specs in self._entries:
+                for spec in specs:
+                    index = find_artifact(spec, value, folded)
+                    if index < 0:
+                        continue
+                    confidence = rule.confidence if spec.confidence is None else spec.confidence
+                    detail = _string_detail(value, folded, index, spec)
+                    results.append(Detection(ref.offset, rule, detail, confidence, "string"))
+                    break
+        return results
+
+    def scan_bytes(self, data: object, base: int = 0, min_length: int = 4) -> List[Detection]:
+        """Extract ASCII/UTF-16LE strings from raw bytes and match them."""
+        return self.match_strings(extract_strings(data, base, min_length))

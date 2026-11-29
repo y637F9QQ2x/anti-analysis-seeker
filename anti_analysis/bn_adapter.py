@@ -1,0 +1,699 @@
+"""Binary Ninja adapter: turns a BinaryView into core models and runs scans.
+
+Only this module and :mod:`.plugin` import ``binaryninja``.  All detection
+logic lives in :mod:`.core`.
+"""
+
+from __future__ import annotations
+
+import bisect
+import dataclasses
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+import binaryninja as bn
+
+from .core.disasm import parse_instruction_tokens
+from .core.errors import ScanCancelled
+from .core.matchers import api_refs_from_strings
+from .core.models import ApiRef, BinarySnapshot, CodeRegion, Detection, DetectionType, Immediate, StringRef
+from .core.names import normalize_api_name
+from .core.rules import RuleSet
+from .core.scanner import HARD_MAX_DETECTIONS, ScanOptions, ScanResult, finalize, scan
+from .core.x86 import find_segment_access_candidates
+
+TAG_TYPE_NAME = "Anti-Analysis"
+TAG_ICON = "AA"
+
+CHUNK_BYTES = 64 * 1024 * 1024
+CHUNK_OVERLAP = 512
+MAX_CODE_BYTES = 512 * 1024 * 1024
+MAX_STRINGS = 500_000
+MAX_STRING_CHARS = 4096
+MAX_SEEDS = 20_000
+MAX_WINDOW = 512
+MAX_FUNCTION_BLOCKS = 200_000
+MAX_BLOCK_INSTRUCTIONS = 4096
+MAX_REFS_PER_SYMBOL = 4096
+MAX_TAG_TEXT = 300
+UNREFERENCED_STRING_FACTOR = 0.75
+LIBRARY_CODE_FACTOR = 0.5
+
+_TOKEN_KINDS = {
+    "InstructionToken": "instruction",
+    "RegisterToken": "register",
+    "IntegerToken": "integer",
+    "PossibleAddressToken": "address",
+    "BeginMemoryOperandToken": "begin_mem",
+    "EndMemoryOperandToken": "end_mem",
+    "TextToken": "text",
+    "OperandSeparatorToken": "separator",
+}
+_STRING_ENCODINGS = {
+    "AsciiString": "ascii",
+    "Utf8String": "utf-8",
+    "Utf16String": "utf-16",
+    "Utf32String": "utf-32",
+}
+_IMPORT_SYMBOL_TYPES = ("ImportAddressSymbol", "ImportedFunctionSymbol", "ExternalSymbol")
+_FUNCTION_SYMBOL_TYPES = ("FunctionSymbol", "LibraryFunctionSymbol")
+
+ProgressCallback = Callable[[str], None]
+CancelCallback = Callable[[], bool]
+Range = Tuple[int, int]
+CallSite = Tuple[int, Optional[int], str]
+
+
+# --------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------
+def _safe_list(producer: Callable[[], Any]) -> List[Any]:
+    try:
+        return list(producer() or [])
+    except Exception:
+        return []
+
+
+def _enum_name(value: Any) -> str:
+    name = getattr(value, "name", None)
+    if isinstance(name, str):
+        return name
+    try:
+        return bn.InstructionTextTokenType(value).name
+    except Exception:
+        return ""
+
+
+def _function_start(obj: Any) -> Optional[int]:
+    function = getattr(obj, "function", None)
+    if function is None:
+        return None
+    start = getattr(function, "start", None)
+    return start if isinstance(start, int) else None
+
+
+def _merge_ranges(ranges: Iterable[Range]) -> List[Range]:
+    merged: List[List[int]] = []
+    for start, end in sorted((s, e) for s, e in ranges if e > s):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(start, end) for start, end in merged]
+
+
+def _in_ranges(address: int, ranges: Sequence[Range]) -> bool:
+    return any(start <= address < end for start, end in ranges)
+
+
+def _check(cancelled: Optional[CancelCallback]) -> None:
+    if cancelled is not None and cancelled():
+        raise ScanCancelled("scan cancelled")
+
+
+def _report(progress: Optional[ProgressCallback], text: str) -> None:
+    if progress is not None:
+        progress(text)
+
+
+def convert_tokens(tokens: Iterable[Any]) -> List[Tuple[str, str, int]]:
+    """Convert ``InstructionTextToken`` objects to the core ``(kind, text, value)`` form."""
+    converted = []
+    for token in tokens or ():
+        kind = _TOKEN_KINDS.get(_enum_name(getattr(token, "type", None)), "other")
+        text = getattr(token, "text", "")
+        value = getattr(token, "value", 0)
+        converted.append((kind, text if isinstance(text, str) else "", value if isinstance(value, int) else 0))
+    return converted
+
+
+def function_ranges(function: Any) -> List[Range]:
+    """Address ranges covered by ``function`` (falls back to its basic blocks)."""
+    ranges = [(r.start, r.end) for r in _safe_list(lambda: function.address_ranges)]
+    if not ranges:
+        ranges = [(b.start, b.end) for b in _safe_list(lambda: function.basic_blocks)]
+    return _merge_ranges(ranges)
+
+
+def has_functions(bv: Any) -> bool:
+    try:
+        for _function in bv.functions:
+            return True
+    except Exception:
+        return False
+    return False
+
+
+# --------------------------------------------------------------------------
+# instruction access
+# --------------------------------------------------------------------------
+class InstructionIndex:
+    """Cached access to basic blocks, instruction boundaries and tokens."""
+
+    def __init__(self, bv: Any) -> None:
+        self._bv = bv
+        self._instructions: Dict[Tuple[int, int], List[Tuple[int, Any]]] = {}
+        self._reached: Dict[Tuple[int, int], int] = {}
+        self._aligned: Dict[int, bool] = {}
+        self._function_blocks: Dict[Any, Tuple[List[int], List[Any]]] = {}
+
+    def blocks_at(self, address: int) -> List[Any]:
+        return _safe_list(lambda: self._bv.get_basic_blocks_at(address))
+
+    def instructions(self, block: Any) -> List[Tuple[int, Any]]:
+        """``(address, tokens)`` for the instructions of ``block``.
+
+        At most MAX_BLOCK_INSTRUCTIONS instructions are cached from the block
+        start; windows past them are decoded on demand (:meth:`_decode_range`).
+        """
+        key = (block.start, block.end)
+        cached = self._instructions.get(key)
+        if cached is None:
+            cached = []
+            address = block.start
+            try:
+                for tokens, length in block:
+                    if not isinstance(length, int) or length <= 0:
+                        break
+                    cached.append((address, tokens))
+                    address += length
+                    if address >= block.end or len(cached) >= MAX_BLOCK_INSTRUCTIONS:
+                        break
+            except Exception:
+                pass
+            self._instructions[key] = cached
+            self._reached[key] = address
+        return cached
+
+    def _decode_range(self, block: Any, low: int, high: int) -> List[Tuple[int, Any]]:
+        """Decode the instructions of ``block`` that start in ``[low, high)`` directly.
+
+        Iterating a ``BasicBlock`` always starts at the block start, so the part of
+        a very long block past the cached instructions is decoded with the block's
+        architecture, beginning at the instruction that contains ``low``.
+        """
+        start, end = max(low, block.start), min(high, block.end)
+        if start >= end:
+            return []
+        try:
+            arch = block.arch
+            width = arch.max_instr_length
+            found, address = block.get_instruction_containing_address(start)
+        except Exception:
+            return []
+        if not found or not isinstance(address, int) or not isinstance(width, int) or width <= 0:
+            return []
+        decoded: List[Tuple[int, Any]] = []
+        while address < end and len(decoded) < MAX_WINDOW:
+            try:
+                tokens, length = arch.get_instruction_text(self._bv.read(address, width), address)
+            except Exception:
+                break
+            if not isinstance(length, int) or length <= 0:
+                break
+            if address >= start:
+                decoded.append((address, tokens))
+            address += length
+        return decoded
+
+    def is_instruction_start(self, address: int) -> bool:
+        """True if an analyzed basic block has an instruction starting at ``address``."""
+        cached = self._aligned.get(address)
+        if cached is not None:
+            return cached
+        result = False
+        for block in self.blocks_at(address):
+            probe = getattr(block, "get_instruction_containing_address", None)
+            if callable(probe):
+                try:
+                    found, start = probe(address)
+                except Exception:
+                    found, start = False, None
+                if found:
+                    if start == address:
+                        result = True
+                        break
+                    continue
+            if any(start == address for start, _tokens in self.instructions(block)):
+                result = True
+                break
+        self._aligned[address] = result
+        return result
+
+    def _block_containing(self, address: int, function_start: Optional[int]) -> Any:
+        for block in self.blocks_at(address):
+            if function_start is None or _function_start(block) == function_start:
+                return block
+        return None
+
+    def _sorted_blocks(self, function: Any) -> Tuple[List[int], List[Any]]:
+        key = getattr(function, "start", None)
+        cached = self._function_blocks.get(key)
+        if cached is None:
+            blocks = sorted(_safe_list(lambda: function.basic_blocks), key=lambda b: (b.start, b.end))
+            blocks = blocks[:MAX_FUNCTION_BLOCKS]
+            cached = ([b.start for b in blocks], blocks)
+            self._function_blocks[key] = cached
+        return cached
+
+    def _window_blocks(self, address: int, low: int, high: int, function_start: Optional[int]) -> List[Any]:
+        """Blocks of the function containing ``address`` that intersect ``[low, high)``.
+
+        Taking every block in the byte range (not only fall-through neighbours)
+        also covers code reached by a branch, e.g. ``jne`` over a ``ret``.
+        """
+        owner = self._block_containing(address, function_start)
+        if owner is None:
+            return []
+        function = getattr(owner, "function", None)
+        if function is None:
+            return [owner]
+        starts, blocks = self._sorted_blocks(function)
+        first = max(0, bisect.bisect_right(starts, low) - 1)
+        last = bisect.bisect_left(starts, high)
+        return [block for block in blocks[first:last] if block.end > low] or [owner]
+
+    def _instructions_in(self, address: int, low: int, high: int, function_start: Optional[int]) -> List[Tuple[int, Any]]:
+        found: Dict[int, Any] = {}
+        for block in self._window_blocks(address, low, high, function_start):
+            for start, tokens in self.instructions(block):
+                if low <= start < high:
+                    found.setdefault(start, tokens)
+            reached = self._reached.get((block.start, block.end), block.end)
+            if reached < min(high, block.end):
+                for start, tokens in self._decode_range(block, max(low, reached), high):
+                    found.setdefault(start, tokens)
+        return sorted(found.items(), key=lambda item: item[0])
+
+    def instructions_after(self, address: int, length: int, function_start: Optional[int] = None) -> List[Tuple[int, Any]]:
+        """Instructions of the same function in ``[address, address + length)``."""
+        return self._instructions_in(address, address, address + length, function_start)
+
+    def instructions_before(self, address: int, length: int, function_start: Optional[int] = None) -> List[Tuple[int, Any]]:
+        """Instructions of the same function in ``[address - length, address)``."""
+        return self._instructions_in(address, max(0, address - length), address, function_start)
+
+
+# --------------------------------------------------------------------------
+# collection
+# --------------------------------------------------------------------------
+def executable_ranges(bv: Any) -> List[Range]:
+    ranges = []
+    for segment in _safe_list(lambda: bv.segments):
+        try:
+            if segment.executable and segment.end > segment.start:
+                ranges.append((segment.start, segment.end))
+        except Exception:
+            continue
+    return _merge_ranges(ranges)
+
+
+def collect_code_regions(
+    bv: Any,
+    ranges: Optional[Sequence[Range]] = None,
+    max_bytes: int = MAX_CODE_BYTES,
+    chunk: int = CHUNK_BYTES,
+    overlap: int = CHUNK_OVERLAP,
+) -> Tuple[List[CodeRegion], List[str]]:
+    """Read the bytes to scan for byte patterns.
+
+    Defaults to the executable segments; falls back to function ranges and
+    finally to the whole view.  Large ranges are read in overlapping chunks.
+    """
+    notes: List[str] = []
+    if ranges is None:
+        ranges = executable_ranges(bv)
+        if not ranges:
+            ranges = _merge_ranges(r for f in _safe_list(lambda: bv.functions) for r in function_ranges(f))
+            if ranges:
+                notes.append("No executable segments: scanned the analyzed function ranges")
+        if not ranges:
+            try:
+                start, end = int(bv.start), int(bv.end)
+            except Exception:
+                start, end = 0, 0
+            if end > start:
+                ranges = [(start, end)]
+                notes.append("No executable segments or functions: scanned the whole view")
+    regions: List[CodeRegion] = []
+    total = 0
+    for start, end in _merge_ranges(ranges):
+        position = start
+        while position < end:
+            if total >= max_bytes:
+                notes.append("Code larger than %d bytes: the remainder was not scanned" % max_bytes)
+                return regions, notes
+            size = min(chunk, end - position, max_bytes - total)
+            read_end = min(end, position + size + overlap)
+            try:
+                data = bv.read(position, read_end - position)
+            except Exception:
+                data = b""
+            if data:
+                regions.append(CodeRegion(position, bytes(data)))
+            total += size
+            position += size
+    return regions, notes
+
+
+def collect_strings(bv: Any, max_strings: int = MAX_STRINGS, max_chars: int = MAX_STRING_CHARS) -> List[StringRef]:
+    """Strings found by Binary Ninja's string analysis."""
+    result: List[StringRef] = []
+    for ref in _safe_list(lambda: bv.strings):
+        if len(result) >= max_strings:
+            break
+        try:
+            value = ref.value
+            start = ref.start
+        except Exception:
+            continue
+        if not isinstance(value, str) or not value or not isinstance(start, int) or start < 0:
+            continue
+        encoding = _STRING_ENCODINGS.get(_enum_name(getattr(ref, "type", None)), "ascii")
+        result.append(StringRef(start, value[:max_chars], encoding))
+    return result
+
+
+def _symbol_name(symbol: Any) -> str:
+    for attribute in ("name", "full_name", "short_name"):
+        try:
+            value = getattr(symbol, attribute)
+        except Exception:
+            continue
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def collect_api_refs(bv: Any, names: Set[str]) -> Tuple[List[ApiRef], List[CallSite]]:
+    """API references for symbols whose normalised name contains one of ``names``.
+
+    Returns the references (imports, function symbols and the code locations
+    referencing them) and the call sites as ``(address, function start, name)``.
+    """
+    refs: List[ApiRef] = []
+    calls: List[CallSite] = []
+    if not names:
+        return refs, calls
+    seen: Set[Tuple[int, str, str]] = set()
+
+    def wanted(name: str) -> bool:
+        normalized = normalize_api_name(name).lower()
+        return bool(normalized) and any(api in normalized for api in names)
+
+    def add(offset: int, name: str, kind: str) -> bool:
+        key = (offset, name, kind)
+        if key in seen or not isinstance(offset, int) or offset < 0:
+            return False
+        seen.add(key)
+        refs.append(ApiRef(offset, name, kind))
+        return True
+
+    groups = [(type_name, "import") for type_name in _IMPORT_SYMBOL_TYPES]
+    groups += [(type_name, "symbol") for type_name in _FUNCTION_SYMBOL_TYPES]
+    for type_name, kind in groups:
+        symbol_type = getattr(bn.SymbolType, type_name, None)
+        if symbol_type is None:
+            continue
+        for symbol in _safe_list(lambda: bv.get_symbols_of_type(symbol_type)):
+            name = _symbol_name(symbol)
+            if not name or not wanted(name):
+                continue
+            address = getattr(symbol, "address", None)
+            if not isinstance(address, int):
+                continue
+            add(address, name, kind)
+            for count, ref in enumerate(_safe_list(lambda: bv.get_code_refs(address))):
+                if count >= MAX_REFS_PER_SYMBOL:
+                    break
+                ref_address = getattr(ref, "address", None)
+                if isinstance(ref_address, int) and add(ref_address, name, "call"):
+                    calls.append((ref_address, _function_start(ref), name))
+    return refs, calls
+
+
+def _chain_length(ruleset: RuleSet) -> int:
+    lengths = [len(spec.after) for rule in ruleset.by_type(DetectionType.CONSTANT) for spec in ruleset.constant_specs(rule)]
+    return max(lengths) if lengths else 0
+
+
+def collect_immediates(
+    index: InstructionIndex,
+    ruleset: RuleSet,
+    regions: Sequence[CodeRegion],
+    call_sites: Sequence[CallSite],
+    function_start: Optional[int] = None,
+    cancelled: Optional[CancelCallback] = None,
+) -> List[Immediate]:
+    """Disassemble only where CONSTANT rules can match.
+
+    * before calls to APIs named in ``near_api`` constraints, and
+    * after FS/GS absolute reads of the displacements used by segment anchors.
+    """
+    if not ruleset.by_type(DetectionType.CONSTANT):
+        return []
+    window = min(max(ruleset.max_constant_window(), 1), MAX_WINDOW)
+    forward = min(window * (_chain_length(ruleset) + 1), MAX_WINDOW)
+    near = ruleset.near_api_names()
+    displacements = ruleset.segment_anchor_values()
+    visited: Set[int] = set()
+    immediates: List[Immediate] = []
+
+    def take(instructions: Iterable[Tuple[int, Any]]) -> None:
+        for address, tokens in instructions:
+            if address in visited:
+                continue
+            visited.add(address)
+            immediates.extend(parse_instruction_tokens(address, convert_tokens(tokens)))
+
+    for address, call_function, name in call_sites:
+        if normalize_api_name(name).lower() in near:
+            if function_start is not None and call_function not in (None, function_start):
+                continue
+            take(index.instructions_before(address, window, call_function))
+    _check(cancelled)
+    if displacements:
+        seeds = 0
+        for region in regions:
+            for offset in find_segment_access_candidates(region.data, displacements):
+                if seeds >= MAX_SEEDS:
+                    break
+                address = region.start + offset
+                if not index.is_instruction_start(address):
+                    continue
+                seeds += 1
+                for block in index.blocks_at(address):
+                    owner = _function_start(block)
+                    if function_start is not None and owner != function_start:
+                        continue
+                    take(index.instructions_after(address, forward, owner))
+                    break
+            _check(cancelled)
+    return immediates
+
+
+# --------------------------------------------------------------------------
+# scanning
+# --------------------------------------------------------------------------
+def _code_ref_addresses(bv: Any, address: int, limit: int = 64) -> List[int]:
+    result = []
+    for ref in _safe_list(lambda: bv.get_code_refs(address)):
+        ref_address = getattr(ref, "address", None)
+        if isinstance(ref_address, int):
+            result.append(ref_address)
+            if len(result) >= limit:
+                break
+    return result
+
+
+def build_snapshot(
+    bv: Any,
+    ruleset: RuleSet,
+    function: Any = None,
+    require_alignment: bool = True,
+    progress: Optional[ProgressCallback] = None,
+    cancelled: Optional[CancelCallback] = None,
+) -> Tuple[BinarySnapshot, List[str], Optional[List[Range]]]:
+    """Collect everything the core scanner needs from ``bv``."""
+    notes: List[str] = []
+    index = InstructionIndex(bv)
+    scope = function_ranges(function) if function is not None else None
+    scope_start = getattr(function, "start", None) if function is not None else None
+
+    _report(progress, "reading code")
+    regions, region_notes = collect_code_regions(bv, scope)
+    notes.extend(region_notes)
+    _check(cancelled)
+
+    _report(progress, "collecting strings")
+    strings = collect_strings(bv)
+    _check(cancelled)
+
+    _report(progress, "collecting API references")
+    api_refs, call_sites = collect_api_refs(bv, ruleset.api_names())
+    if ruleset.by_type(DetectionType.API_CALL):
+        api_refs.extend(api_refs_from_strings(strings))
+    if scope is not None:
+        api_refs = [r for r in api_refs if r.kind == "string" or (r.kind == "call" and _in_ranges(r.offset, scope))]
+        call_sites = [c for c in call_sites if _in_ranges(c[0], scope)]
+    _check(cancelled)
+
+    _report(progress, "collecting instruction operands")
+    immediates = collect_immediates(index, ruleset, regions, call_sites, scope_start, cancelled)
+
+    instruction_filter = None
+    if require_alignment:
+        if has_functions(bv):
+            instruction_filter = index.is_instruction_start
+        else:
+            notes.append("No analyzed functions: byte patterns were not checked against instruction boundaries")
+    snapshot = BinarySnapshot(regions, strings, api_refs, immediates, instruction_filter)
+    return snapshot, notes, scope
+
+
+def library_function_name(bv: Any, address: int) -> Optional[str]:
+    """Name of the library function containing ``address``, if any.
+
+    Binary Ninja marks functions recognised from signature libraries (compiler
+    runtimes such as the MSVC CRT) with ``LibraryFunctionSymbol``.
+    """
+    for function in _safe_list(lambda: bv.get_functions_containing(address)):
+        try:
+            symbol = function.symbol
+        except Exception:
+            continue
+        if _enum_name(getattr(symbol, "type", None)) == "LibraryFunctionSymbol":
+            name = getattr(symbol, "name", None) or getattr(function, "name", None)
+            return str(name) if name else "library code"
+    return None
+
+
+def _post_process(
+    bv: Any,
+    detections: Sequence[Detection],
+    scope: Optional[Sequence[Range]],
+    min_confidence: float,
+    cancelled: Optional[CancelCallback] = None,
+) -> List[Detection]:
+    result: List[Detection] = []
+    for count, detection in enumerate(detections):
+        if count % 256 == 0:
+            _check(cancelled)
+        if detection.source == "string":
+            if scope is not None:
+                # Look at every reference: the one from the scanned function may come after many others.
+                refs = _code_ref_addresses(bv, detection.offset, MAX_REFS_PER_SYMBOL)
+                if not any(_in_ranges(address, scope) for address in refs):
+                    continue
+            elif not _code_ref_addresses(bv, detection.offset, 1):
+                detection = dataclasses.replace(
+                    detection,
+                    confidence=detection.confidence * UNREFERENCED_STRING_FACTOR,
+                    detail=detection.detail + " (no code references)",
+                )
+        else:
+            if scope is not None and not _in_ranges(detection.offset, scope):
+                continue
+            library = library_function_name(bv, detection.offset)
+            if library is not None:
+                detection = dataclasses.replace(
+                    detection,
+                    confidence=detection.confidence * LIBRARY_CODE_FACTOR,
+                    detail=detection.detail + " (in library function " + library + ")",
+                )
+        if detection.confidence + 1e-9 < min_confidence:
+            continue
+        result.append(detection)
+    return result
+
+
+def scan_view(
+    bv: Any,
+    ruleset: Optional[RuleSet] = None,
+    options: Optional[ScanOptions] = None,
+    function: Any = None,
+    require_alignment: bool = True,
+    progress: Optional[ProgressCallback] = None,
+    cancelled: Optional[CancelCallback] = None,
+) -> ScanResult:
+    """Scan a BinaryView (or only ``function``) and return the result.
+
+    The limits of ``options`` count reported evidence only: they are applied after
+    out-of-scope evidence was dropped and confidences were adjusted.
+    """
+    rules = RuleSet.builtin() if ruleset is None else ruleset
+    opts = ScanOptions() if options is None else options
+    active = rules.filter(categories=opts.categories, min_severity=opts.min_severity)
+    snapshot, notes, scope = build_snapshot(bv, active, function, require_alignment, progress, cancelled)
+    # Post-processing drops strings referenced outside a scanned function and, with a minimum
+    # confidence, down-weighted evidence.  Only when it cannot drop anything is the per-rule limit
+    # (lowest addresses first) exact before it; it is applied early then, to bound the work.  The
+    # total limit always comes last because it ranks by the adjusted confidence.
+    exact_early = scope is None and opts.min_confidence <= 0.0
+    early = dataclasses.replace(
+        opts,
+        max_per_rule=opts.max_per_rule if exact_early else HARD_MAX_DETECTIONS,
+        max_detections=HARD_MAX_DETECTIONS,
+    )
+    result = scan(snapshot, active, early, progress, cancelled)
+    _report(progress, "checking references")
+    final = finalize(_post_process(bv, result.detections, scope, opts.min_confidence, cancelled), opts)
+    for rule_id, count in final.truncated.items():
+        result.truncated[rule_id] = result.truncated.get(rule_id, 0) + count
+    result.detections = final.detections
+    result.notes = notes + result.notes
+    return result
+
+
+# --------------------------------------------------------------------------
+# tags
+# --------------------------------------------------------------------------
+def tag_text(detection: Detection) -> str:
+    rule = detection.rule
+    text = "%s: %s [%s, severity %d, confidence %.2f]" % (
+        rule.name,
+        detection.detail,
+        rule.id,
+        rule.severity,
+        detection.confidence,
+    )
+    return text if len(text) <= MAX_TAG_TEXT else text[: MAX_TAG_TEXT - 3] + "..."
+
+
+def _has_tag(tags: Iterable[Any], type_name: str, data: str) -> bool:
+    for tag in tags:
+        tag_type = getattr(tag, "type", None)
+        if getattr(tag_type, "name", None) == type_name and getattr(tag, "data", None) == data:
+            return True
+    return False
+
+
+def apply_tags(bv: Any, detections: Sequence[Detection], type_name: str = TAG_TYPE_NAME, icon: str = TAG_ICON) -> int:
+    """Tag each detection address once; returns the number of tags added."""
+    if not detections:
+        return 0
+    if bv.get_tag_type(type_name) is None:
+        bv.create_tag_type(type_name, icon)
+    added = 0
+    for detection in detections:
+        data = tag_text(detection)
+        address = detection.offset
+        functions = _safe_list(lambda: bv.get_functions_containing(address))
+        if functions:
+            function = functions[0]
+            if _has_tag(_safe_list(lambda: function.get_tags_at(address)), type_name, data):
+                continue
+            function.add_tag(type_name, data, address)
+        else:
+            if _has_tag(_safe_list(lambda: bv.get_tags_at(address)), type_name, data):
+                continue
+            bv.add_tag(address, type_name, data)
+        added += 1
+    return added
+
+
+def remove_tags(bv: Any, type_name: str = TAG_TYPE_NAME) -> bool:
+    """Remove the tag type created by this plugin (and with it all its tags)."""
+    if bv.get_tag_type(type_name) is None:
+        return False
+    bv.remove_tag_type(type_name)
+    return True
