@@ -125,7 +125,7 @@ def test_license(manifest):
     with open(os.path.join(REPO, "LICENSE"), encoding="utf-8") as handle:
         license_file = handle.read()
     assert license_file == MIT_TEXT
-    assert manifest["license"]["text"] == MIT_TEXT.split("\n", 2)[2].rstrip("\n")
+    assert manifest["license"]["text"] == MIT_TEXT
 
 
 def test_repository_files_exist():
