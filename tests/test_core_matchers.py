@@ -757,3 +757,97 @@ def test_find_offsets_returns_offsets_per_rule():
         "ins_rdtsc": [6], "ins_int2d": [4], "ins_vmware_backdoor": [8],
     }
     assert matcher.find_offsets(b"") == {}
+
+
+# --------------------------------------------------------------------------
+# windowed string extraction: exactly the strings of one scan over the whole buffer
+# --------------------------------------------------------------------------
+def whole_buffer_strings(data, base=0, min_length=4, max_strings=200_000, max_length=4096):
+    """extract_strings as one regex call over the whole buffer finds the strings (the reference)."""
+    import bisect
+    import re
+
+    ascii_re = re.compile(rb"[\x20-\x7e\t]{%d,}" % min_length)
+    utf16_re = re.compile(rb"(?:[\x20-\x7e\t]\x00){%d,}" % min_length)
+    narrow, starts, ends = [], [], []
+    for found in ascii_re.finditer(data):
+        start, end = found.span()
+        narrow.append(StringRef(base + start, data[start:min(end, start + max_length)].decode("ascii"), "ascii"))
+        starts.append(start)
+        ends.append(end)
+        if len(narrow) >= max_strings:
+            break
+    wide = []
+    for found in utf16_re.finditer(data):
+        start, end = found.span()
+        slot = bisect.bisect_right(starts, start) - 1
+        if slot >= 0 and start < ends[slot]:
+            while start < ends[slot]:
+                start += 2
+            if (end - start) // 2 < min_length:
+                continue
+        wide.append(StringRef(base + start, data[start:min(end, start + 2 * max_length)].decode("utf-16-le"),
+                              "utf-16"))
+        if len(wide) >= max_strings:
+            break
+    return sorted(narrow + wide, key=lambda ref: (ref.offset, ref.encoding))[:max_strings]
+
+
+@pytest.mark.parametrize("window", [9, 10, 11, 16, 33, 1 << 20])
+def test_windowed_string_extraction_finds_what_one_scan_finds(monkeypatch, window):
+    import random
+
+    from anti_analysis.core import matchers
+
+    monkeypatch.setattr(matchers, "STRING_SCAN_WINDOW", window)
+    rng = random.Random(window)
+    pieces = [b"\x00", b"\x01", b"\xff", b"a", b"Z", b"\t", b"a\x00", b"x\x00y\x00z\x00", b"VBox", b"..."]
+    for _ in range(400):
+        data = b"".join(rng.choice(pieces) for _ in range(rng.randrange(0, 60)))
+        for min_length in (1, 2, 4):
+            if window <= 2 * min_length:
+                continue
+            got = extract_strings(data, 0x40, min_length=min_length, max_length=5)
+            assert got == whole_buffer_strings(data, 0x40, min_length=min_length, max_length=5), (window, data)
+        assert extract_strings(data, max_strings=2) == whole_buffer_strings(data, max_strings=2)
+
+
+def test_strings_longer_than_a_window_are_followed_whole(monkeypatch):
+    from anti_analysis.core import matchers
+
+    monkeypatch.setattr(matchers, "STRING_SCAN_WINDOW", 64)
+    long_ascii = b"A" * 1000
+    long_wide = "W".encode("utf-16-le") * 700
+    data = b"\x01" * 50 + long_ascii + b"\x00\x01" + long_wide + b"\x02" + b"tail"
+    refs = extract_strings(data, max_length=8000)
+    assert [(ref.offset, len(ref.value), ref.encoding) for ref in refs] == [
+        (50, 1000, "ascii"), (1052, 700, "utf-16"), (data.index(b"tail"), 4, "ascii")]
+    assert refs == whole_buffer_strings(data, max_length=8000)
+
+
+def test_string_runs_keep_every_regex_call_within_a_window():
+    import re
+
+    from anti_analysis.core import matchers
+
+    class Counting:
+        def __init__(self, real):
+            self.real = real
+            self.spans = []
+
+        def finditer(self, data, position=0, endpos=None):
+            end = len(data) if endpos is None else min(endpos, len(data))
+            self.spans.append(end - position)
+            return self.real.finditer(data, position, end)
+
+        def match(self, data, position, endpos):
+            self.spans.append(min(endpos, len(data)) - position)
+            return self.real.match(data, position, endpos)
+
+    found = Counting(re.compile(rb"(?:[\x20-\x7e\t]\x00){4,}"))
+    run = Counting(re.compile(rb"(?:[\x20-\x7e\t]\x00)*"))
+    data = bytes(5000) + "x".encode("utf-16-le") * 3000 + bytes(5000)
+    assert list(matchers._runs(found, run, data, 2, 4, window=512)) == [(5000, 11000)]
+    assert max(found.spans + run.spans) <= 512
+    with pytest.raises(ValueError, match="window"):
+        list(matchers._runs(found, run, data, 2, 4, window=8))  # a match of 8 bytes would never fit

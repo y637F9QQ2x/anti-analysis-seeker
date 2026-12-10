@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import bisect
 import re
-from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from .models import ApiRef, Detection, DetectionType, Immediate, Rule, StringRef
 from .names import is_identifier, normalize_api_name
@@ -455,6 +455,14 @@ def _find_call(
 # Strings
 # --------------------------------------------------------------------------
 _STRING_REGEX_CACHE: Dict[int, Tuple["re.Pattern[bytes]", "re.Pattern[bytes]"]] = {}
+# Bytes one regex call of the string extraction examines (plus what a string
+# reaching past them needs).  Python's regex engine holds the GIL for a whole
+# call, and a buffer without strings is one long call otherwise.
+STRING_SCAN_WINDOW = 1 << 20
+# The character runs the string regexes repeat: ASCII characters, and UTF-16LE
+# units (an ASCII character followed by a zero byte).
+_ASCII_RUN = re.compile(rb"[\x20-\x7e\t]*")
+_UTF16_RUN = re.compile(rb"(?:[\x20-\x7e\t]\x00)*")
 
 
 def _string_regexes(min_length: int) -> Tuple["re.Pattern[bytes]", "re.Pattern[bytes]"]:
@@ -465,6 +473,56 @@ def _string_regexes(min_length: int) -> Tuple["re.Pattern[bytes]", "re.Pattern[b
         cached = (ascii_re, utf16_re)
         _STRING_REGEX_CACHE[min_length] = cached
     return cached
+
+
+def _runs(
+    found_re: "re.Pattern[bytes]",
+    run_re: "re.Pattern[bytes]",
+    buffer: bytes,
+    width: int,
+    min_units: int,
+    window: Optional[int] = None,
+) -> Iterator[Tuple[int, int]]:
+    """``(start, end)`` of every match ``found_re.finditer(buffer)`` yields, from calls that each examine about
+    ``window`` bytes.
+
+    ``found_re`` repeats a ``width``-byte unit at least ``min_units`` times
+    and ``run_re`` any number of times, so a match is a maximal run of units.
+    A match ending less than one unit before the end of a window may go on:
+    it is followed window by window with ``run_re``.  A match that starts
+    less than ``min_units`` units before the end of a window is not seen in
+    it, so the next window starts there.  Anything else is exactly what one
+    call over the whole buffer finds.  ``window`` defaults to
+    ``STRING_SCAN_WINDOW`` and must exceed ``width * min_units``.
+    """
+    if window is None:
+        window = STRING_SCAN_WINDOW
+    shortest = width * min_units
+    if window <= shortest:
+        raise ValueError("the scan window must be longer than the shortest match")
+    size = len(buffer)
+    position = 0
+    while position < size:
+        end = position + window
+        if end >= size:
+            for found in found_re.finditer(buffer, position):
+                yield found.span()
+            return
+        resume = max(position, end - shortest + 1)
+        for found in found_re.finditer(buffer, position, end):
+            start, stop = found.span()
+            if stop + width > end:
+                while True:  # the run reaches the end of the window: follow it
+                    limit = min(size, stop + window)
+                    stop = run_re.match(buffer, stop, limit).end()  # type: ignore[union-attr]
+                    if stop + width <= limit or limit >= size:
+                        break
+                yield start, stop
+                resume = stop
+                break
+            yield start, stop
+            resume = max(stop, end - shortest + 1)
+        position = resume
 
 
 def extract_strings(
@@ -489,8 +547,7 @@ def extract_strings(
     narrow: List[StringRef] = []
     narrow_starts: List[int] = []
     narrow_ends: List[int] = []
-    for found in ascii_re.finditer(buffer):
-        start, end = found.span()
+    for start, end in _runs(ascii_re, _ASCII_RUN, buffer, 1, min_length):
         text = buffer[start : min(end, start + max_length)].decode("ascii")
         narrow.append(StringRef(base + start, text, "ascii"))
         narrow_starts.append(start)
@@ -498,8 +555,7 @@ def extract_strings(
         if len(narrow) >= max_strings:
             break
     wide: List[StringRef] = []
-    for found in utf16_re.finditer(buffer):
-        start, end = found.span()
+    for start, end in _runs(utf16_re, _UTF16_RUN, buffer, 2, min_length):
         # "abc.exe\0" followed by a UTF-16 string makes the last ASCII character
         # look like the first UTF-16 one; skip characters inside an ASCII string.
         slot = bisect.bisect_right(narrow_starts, start) - 1

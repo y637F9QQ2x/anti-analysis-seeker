@@ -195,3 +195,85 @@ def test_limits_are_inclusive():
     assert compile_hex_pattern("0F" + " [1] 0F" * 4).min_length == 9
     assert compile_hex_pattern("0F (" + "|".join(["31"] * 16) + ")").max_length == 2
     assert compile_hex_pattern("0F (" + "31" * 16 + "|32)").max_length == 17
+
+
+# --------------------------------------------------------------------------
+# windowed searching: exactly the matches of one search over the whole buffer
+# --------------------------------------------------------------------------
+def whole_buffer_matches(pattern, data, limit=10_000):
+    """The matches of the pattern found by searches over the whole buffer (finditer without windows)."""
+    found = []
+    position = 0
+    while len(found) < limit:
+        match = pattern._regex.search(data, position)
+        if match is None:
+            return found
+        found.append(match.span())
+        position = match.start() + 1
+    return found
+
+
+class _CountingRegex:
+    """Stands in for a compiled pattern and records how many bytes each search may examine."""
+
+    def __init__(self, real):
+        self.real = real
+        self.spans = []
+
+    def search(self, data, position, endpos=None):
+        end = len(data) if endpos is None else min(endpos, len(data))
+        self.spans.append(end - position)
+        return self.real.search(data, position, end)
+
+
+WINDOWED_PATTERNS = [
+    ("0F 31", False),
+    ("(B8|B9|BA|BB|BE|BF) 68 58 4D 56", False),  # no literal prefix: tried at every position
+    ("?5 8B", False),
+    ("41 [1-2] 42", False),
+    ("66 BA 58 56 [0-16] (EC|ED)", False),
+    ("CC", True),  # isolated: lookbehind and lookahead around the match
+    ("0F 0B", True),
+]
+
+
+@pytest.mark.parametrize("window", [1, 2, 3, 5, 8, 64])
+@pytest.mark.parametrize("text, isolated", WINDOWED_PATTERNS)
+def test_windowed_search_finds_what_one_search_finds(monkeypatch, window, text, isolated):
+    import random
+
+    from anti_analysis.core import hexpattern
+
+    pattern = compile_hex_pattern(text, isolated=isolated)
+    rng = random.Random(f"{text}-{window}")
+    alphabet = bytes.fromhex("0F 31 0B 05 15 8B 41 42 00 66 BA 58 56 EC ED B8 BF 68 4D CC 90")
+    expected = {}
+    for trial in range(60):
+        data = bytes(rng.choice(alphabet) for _ in range(rng.randrange(0, 120)))
+        expected[trial] = whole_buffer_matches(pattern, data)
+    monkeypatch.setattr(hexpattern, "SEARCH_WINDOW", window)
+    rng = random.Random(f"{text}-{window}")
+    for trial in range(60):
+        data = bytes(rng.choice(alphabet) for _ in range(rng.randrange(0, 120)))
+        assert list(pattern.finditer(data)) == expected[trial], (text, window, data.hex())
+        assert list(pattern.finditer(data, limit=2)) == expected[trial][:2]
+
+
+def test_every_search_examines_one_window_and_the_reach_past_it(monkeypatch):
+    from anti_analysis.core import hexpattern
+
+    monkeypatch.setattr(hexpattern, "SEARCH_WINDOW", 4096)
+    pattern = compile_hex_pattern("(B8|B9|BA|BB|BE|BF) 68 58 4D 56")
+    counting = _CountingRegex(pattern._regex)
+    pattern._regex = counting
+    data = bytes(100_000) + bytes.fromhex("B9 68 58 4D 56") + bytes(50_000)
+    assert list(pattern.finditer(data)) == [(100_000, 100_005)]
+    assert max(counting.spans) <= 4096 + pattern.max_length
+    assert len(counting.spans) >= 150_000 // 4096
+
+    isolated = compile_hex_pattern("CC", isolated=True)
+    counting = _CountingRegex(isolated._regex)
+    isolated._regex = counting
+    data = b"\x90" * 9000 + b"\xcc" + b"\x90" * 9000 + b"\xcc\xcc"
+    assert list(isolated.finditer(data)) == [(9000, 9001)]  # the doubled CC at the end is not isolated
+    assert max(counting.spans) <= 4096 + 2 * isolated.max_length

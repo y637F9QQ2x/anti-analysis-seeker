@@ -40,6 +40,11 @@ MAX_JUMPS = 4
 MAX_ALTERNATIVES = 16
 MAX_ALTERNATIVE_BYTES = 16
 DEFAULT_MATCH_LIMIT = 100_000
+# Start positions one regex search covers.  Python's regex engine holds the GIL
+# for a whole call, and a pattern without a literal prefix (such as
+# "(B8|B9) 68 58 4D 56") is tried at every position: one search over a large
+# buffer would block every other Python thread for a long time.
+SEARCH_WINDOW = 1 << 20
 
 _HEX_DIGITS = "0123456789abcdefABCDEF"
 _WHITESPACE = " \t\r\n"
@@ -319,16 +324,29 @@ class HexPattern:
         restarts one byte after each match start, so rejected candidates never
         cost a Python-level iteration (``re`` skips them, using its fast
         literal-prefix search when the pattern starts with literal bytes).
+
+        Each search covers at most ``SEARCH_WINDOW`` start positions and sees
+        the pattern's reach past them (its longest match, twice that for an
+        isolated pattern, whose lookahead reads one more copy), so it finds
+        exactly what one search over the whole buffer would, without holding
+        the GIL for longer than one window takes.
         """
         if not isinstance(data, bytes):
             data = bytes(data)
         search = self._regex.search
+        size = len(data)
+        reach = self.max_length * (2 if self.isolated else 1)
         produced = 0
         position = 0
         while produced < limit:
-            found = search(data, position)
-            if found is None:
-                return
+            window = position + SEARCH_WINDOW
+            last = window >= size
+            found = search(data, position) if last else search(data, position, window + reach)
+            if found is None or (not last and found.start() >= window):
+                if last:
+                    return
+                position = window  # no match starts in this window
+                continue
             start = found.start()
             produced += 1
             yield start, found.end()
