@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Dict, List, Optional, Tuple
 
 from .errors import ParseError, RuleError
@@ -256,12 +257,12 @@ def parse_string_pattern(pattern: Any) -> StringSpec:
     return StringSpec(text, word, case_sensitive, exclude, confidence)
 
 
-_PARSERS = {
+_PARSERS = MappingProxyType({
     DetectionType.API_CALL.value: parse_api_pattern,
     DetectionType.INSTRUCTION.value: parse_instruction_pattern,
     DetectionType.CONSTANT.value: parse_constant_pattern,
     DetectionType.STRING.value: parse_string_pattern,
-}
+})
 
 
 def parse_pattern(detection_type: Any, pattern: Any) -> Any:

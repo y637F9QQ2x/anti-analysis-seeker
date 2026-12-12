@@ -6,7 +6,7 @@ import binaryninja
 
 from anti_analysis import bn_adapter
 from anti_analysis.core.errors import ScanCancelled
-from anti_analysis.core.models import BinarySnapshot, CodeRegion, Detection
+from anti_analysis.core.models import BinarySnapshot, CodeRegion, Detection, Rule
 from anti_analysis.core.rules import RuleSet
 from anti_analysis.core.scanner import ScanOptions, scan
 
@@ -522,15 +522,15 @@ def test_block_iteration_edge_cases():
 
 
 def build_branch_over_return(asm):
-    """KernelBase pattern: PEB load, jne over `add rsp; ret`, int3 padding, then the check."""
+    """Synthetic layout: PEB load, a branch over an early `add rsp; ret` exit, int3 padding, then the check."""
     I, R, N, A, M, T = asm.I, asm.R, asm.N, asm.A, asm.M, asm.T
     bv = binaryninja.BinaryView(bytes([0xCC]) * 0x100, start=0x1000, arch=binaryninja.Architecture("x86_64", 15, 8))
     bv.add_segment(0x1000, 0x100, RX)
     function = bv.add_function(0x1000, [
         [I("65 48 8B 04 25 60 00 00 00", "mov", R("rax"), M(R("gs"), T(":"), A(0x60), size="qword")),
          I("75 06", "jne", A(0x1011))],
-        [I("48 83 C4 28", "add", R("rsp"), N(0x28)), I("C3", "retn")],
-        (0x1011, [I("80 78 02 01", "cmp", M(R("rax"), T("+"), N(2), size="byte"), N(1)), I("C3", "retn")]),
+        [I("48 83 C4 38", "add", R("rsp"), N(0x38)), I("C3", "retn")],
+        (0x1011, [I("80 78 02 00", "cmp", M(R("rax"), T("+"), N(2), size="byte"), N(0)), I("C3", "retn")]),
     ], name="is_being_debugged")
     return bv, function
 
@@ -713,3 +713,261 @@ def test_library_function_name_fallbacks(x86_sample):
             return [NoSymbol()]
 
     assert bn_adapter.library_function_name(View(), 0x10) is None
+
+
+# --------------------------------------------------------------------------
+# limits are disclosed in the notes
+# --------------------------------------------------------------------------
+def _peb_check(asm):
+    I, R, N, A, M, T = asm.I, asm.R, asm.N, asm.A, asm.M, asm.T
+    return [
+        I("64 A1 30 00 00 00", "mov", R("eax"), M(R("fs"), T(":"), A(0x30), size="dword")),
+        I("0F B6 40 02", "movzx", R("eax"), M(R("eax"), T("+"), N(2), size="byte")),
+        I("C3", "retn"),
+    ]
+
+
+def build_candidate_flood(asm, copies=3):
+    """Unaligned copies of an FS:[30h] read (outside every function) before a real PEB check."""
+    bv = binaryninja.BinaryView(b"\x00" * 0x2000, start=0x400000)
+    bv.add_segment(0x401000, 0x1000, RX)
+    bv.write(0x401000, bytes.fromhex("64 A1 30 00 00 00") * copies)
+    bv.add_function(0x401100, [_peb_check(asm)], name="peb_check")
+    return bv
+
+
+def test_the_candidate_limit_is_noted(asm, monkeypatch):
+    bv = build_candidate_flood(asm)
+    uncapped = bn_adapter.scan_view(bv)
+    assert {("ins_peb_access", 0x401100), ("const_peb_being_debugged", 0x401106)} <= hits(uncapped.detections)
+    assert not any(note.startswith("FS/GS reads") for note in uncapped.notes)
+    monkeypatch.setattr(bn_adapter, "MAX_CANDIDATES", 2)
+    capped = bn_adapter.scan_view(bv)
+    # The junk fills the candidate limit, so the real check is not followed - and the report says so.
+    assert ("const_peb_being_debugged", 0x401106) not in hits(capped.detections)
+    assert ("ins_peb_access", 0x401100) in hits(capped.detections)
+    assert "FS/GS reads: more than 2 candidates in the region at 0x401000; later ones were not examined" in capped.notes
+
+
+def test_the_seed_limit_is_noted(x86_sample, monkeypatch):
+    bv, _functions = x86_sample
+    monkeypatch.setattr(bn_adapter, "MAX_SEEDS", 1)
+    result = bn_adapter.scan_view(bv)
+    assert ("FS/GS reads: only the first 1 aligned reads were followed; later PEB/TEB checks may be missed"
+            in result.notes)
+    assert ("const_peb_being_debugged", 0x401006) in hits(result.detections)
+
+
+def build_two_peb_regions(asm):
+    bv = binaryninja.BinaryView(b"\x00" * 0x4000, start=0x400000)
+    for base in (0x401000, 0x403000):
+        bv.add_segment(base, 0x100, RX)
+        bv.add_function(base, [_peb_check(asm)], name="peb_%x" % base)
+    return bv
+
+
+def test_seeding_stops_at_the_seed_limit(asm, monkeypatch):
+    bv = build_two_peb_regions(asm)
+    regions, _notes = bn_adapter.collect_code_regions(bv)
+    assert [region.start for region in regions] == [0x401000, 0x403000]
+    ruleset = RuleSet.builtin()
+    full = bn_adapter.collect_immediates(bn_adapter.InstructionIndex(bv), ruleset, regions, [])
+    assert {i.offset for i in full} >= {0x401000, 0x401006, 0x403000, 0x403006}
+    calls = []
+    original = bn_adapter.find_segment_access_candidates
+
+    def spy(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(bn_adapter, "find_segment_access_candidates", spy)
+    monkeypatch.setattr(bn_adapter, "MAX_SEEDS", 1)
+    notes = []
+    limited = bn_adapter.collect_immediates(bn_adapter.InstructionIndex(bv), ruleset, regions, [], notes=notes)
+    assert len(calls) == 1  # the second region is not searched once the limit is reached
+    assert {i.offset for i in limited} >= {0x401000, 0x401006}
+    assert not any(i.offset >= 0x403000 for i in limited)
+    assert notes == ["FS/GS reads: only the first 1 aligned reads were followed; later PEB/TEB checks may be missed"]
+
+
+def test_seeding_honours_cancellation(asm, monkeypatch):
+    bv = build_two_peb_regions(asm)
+    regions, _notes = bn_adapter.collect_code_regions(bv)
+    calls = []
+    original = bn_adapter.find_segment_access_candidates
+
+    def spy(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(bn_adapter, "find_segment_access_candidates", spy)
+
+    def never():
+        return False
+
+    bn_adapter.collect_immediates(bn_adapter.InstructionIndex(bv), RuleSet.builtin(), regions, [], cancelled=never)
+    assert calls and all(args[3] is never for args in calls)  # the candidate search polls the same callback
+    phases = []
+
+    def cancel_while_seeding():
+        return bool(phases) and phases[-1] == "collecting instruction operands"
+
+    with pytest.raises(ScanCancelled):
+        bn_adapter.scan_view(bv, progress=phases.append, cancelled=cancel_while_seeding)
+    assert phases[-1] == "collecting instruction operands"
+
+
+def test_wide_constant_windows_are_noted(x86_sample):
+    bv, _functions = x86_sample
+    note = ("CONSTANT rules with a window above 512 bytes are matched only within 512 bytes of call sites "
+            "and FS/GS reads")
+    assert note not in bn_adapter.scan_view(bv).notes
+    wide = Rule(id="custom_wide", name="Wide window", category="ANTI_DEBUG", description="test rule",
+                detection_type="CONSTANT", severity=3,
+                patterns=[{"value": 7, "near_api": ["NtQueryInformationProcess"], "window": 2000}])
+    result = bn_adapter.scan_view(bv, RuleSet.builtin().merged(RuleSet([wide])))
+    assert note in result.notes
+
+
+def test_scanned_bytes_count_overlapping_chunks_once(x86_sample, monkeypatch):
+    bv, _functions = x86_sample
+    original = bn_adapter.collect_code_regions
+
+    def small_chunks(view, ranges=None):
+        return original(view, ranges, chunk=0x300, overlap=0x10)
+
+    monkeypatch.setattr(bn_adapter, "collect_code_regions", small_chunks)
+    result = bn_adapter.scan_view(bv)
+    assert result.stats["regions"] == 6 and result.stats["bytes"] == 0x1000
+
+
+# --------------------------------------------------------------------------
+# other architectures
+# --------------------------------------------------------------------------
+def build_arm_lookalike(asm, arch_name):
+    """Aligned 4-byte words whose first bytes look like rdtsc and int 2d, plus an IsDebuggerPresent call."""
+    I, A = asm.I, asm.A
+    arch = binaryninja.Architecture(arch_name, 4, 8)
+    bv = binaryninja.BinaryView(b"\x00" * 0x3000, start=0x400000, arch=arch, view_type="ELF")
+    bv.add_segment(0x401000, 0x1000, RX)
+    bv.add_segment(0x402000, 0x1000, RO)
+    bv.add_function(0x401000, [[
+        I("0F 31 00 94", "bl", A(0x401100)),
+        I("CD 2D 00 94", "bl", A(0x402000)),
+        I("C0 03 5F D6", "ret"),
+    ]], name="checks")
+    bv.add_symbol(ST.ImportAddressSymbol, "IsDebuggerPresent", 0x402000)
+    bv.add_code_ref(0x401004, 0x402000)
+    return bv
+
+
+def test_non_x86_views_skip_the_byte_rules_and_the_segment_search(asm, monkeypatch):
+    x86_view = build_arm_lookalike(asm, "x86")
+    assert {("ins_rdtsc", 0x401000), ("ins_int2d", 0x401004)} <= hits(bn_adapter.scan_view(x86_view).detections)
+    calls = []
+    original = bn_adapter.find_segment_access_candidates
+
+    def spy(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(bn_adapter, "find_segment_access_candidates", spy)
+    bv = build_arm_lookalike(asm, "aarch64")
+    result = bn_adapter.scan_view(bv)
+    found = hits(result.detections)
+    assert not any(rule_id.startswith("ins_") for rule_id, _address in found)
+    assert ("api_is_debugger_present", 0x401004) in found
+    assert "Byte-pattern rules skipped: architecture aarch64 is not x86" in result.notes
+    assert calls == []
+    function_scan = bn_adapter.scan_view(bv, function=bv.functions[0])
+    assert not any(d.rule.id.startswith("ins_") for d in function_scan.detections)
+    assert "Byte-pattern rules skipped: architecture aarch64 is not x86" in function_scan.notes
+
+
+def test_architecture_helpers():
+    assert bn_adapter._is_x86(None) and bn_adapter._is_x86("x86") and bn_adapter._is_x86("x86_16")
+    assert bn_adapter._is_x86("x86_64") and not bn_adapter._is_x86("aarch64") and not bn_adapter._is_x86("armv7")
+    bv = binaryninja.BinaryView(b"")
+    assert bn_adapter._architecture_name(bv) == "x86"
+    bv.arch = None
+    assert bn_adapter._architecture_name(bv) is None
+
+    class NoArchitecture:
+        @property
+        def arch(self):
+            raise RuntimeError("no architecture")
+
+    assert bn_adapter._architecture_name(NoArchitecture()) is None
+    assert bn_adapter._architecture_name(bv, NoArchitecture()) is None
+
+
+# --------------------------------------------------------------------------
+# a seed in a long basic block decodes only its window
+# --------------------------------------------------------------------------
+def test_a_seed_in_a_long_block_decodes_only_its_window(asm, monkeypatch):
+    I = asm.I
+    padding = 5000
+    bv = binaryninja.BinaryView(b"\x00" * 0x4000, start=0x400000)
+    bv.add_segment(0x401000, 0x2000, RX)
+    bv.add_function(0x401000, [[I("90", "nop") for _ in range(padding)] + _peb_check(asm)], name="long_block")
+    check = 0x401000 + padding
+    decoded = []
+    text = binaryninja.Architecture.get_instruction_text
+    iterate = binaryninja.BasicBlock.__iter__
+
+    def counting_text(self, data, addr):
+        decoded.append(addr)
+        return text(self, data, addr)
+
+    def counting_iter(self):
+        for item in iterate(self):
+            decoded.append(None)
+            yield item
+
+    monkeypatch.setattr(binaryninja.Architecture, "get_instruction_text", counting_text)
+    monkeypatch.setattr(binaryninja.BasicBlock, "__iter__", counting_iter)
+    index = bn_adapter.InstructionIndex(bv)
+    assert [a for a, _t in index.instructions_after(check, 144)] == [check, check + 6, check + 10]
+    assert len(decoded) < 600  # iterating the block would decode thousands of instructions
+    decoded.clear()
+    result = bn_adapter.scan_view(bv)
+    assert {("ins_peb_access", check), ("const_peb_being_debugged", check + 6)} <= hits(result.detections)
+    assert len(decoded) < 600
+
+
+# --------------------------------------------------------------------------
+# tagging is one undo step
+# --------------------------------------------------------------------------
+def test_tags_are_one_undo_step(x86_sample):
+    bv, _functions = x86_sample
+    detections = bn_adapter.scan_view(bv).detections
+    assert bv.undo_groups == []
+    added = bn_adapter.apply_tags(bv, detections)
+    assert added == len(detections) >= 3
+    assert len(bv.undo_groups) == 1
+    (group,) = bv.undo_groups
+    assert {kind for kind, _address, _data in group} == {"function_tag", "data_tag"}
+    assert sorted(address for _kind, address, _data in group) == sorted(d.offset for d in detections)
+
+
+def test_undo_group_fallbacks_and_revert(x86_sample, monkeypatch):
+    bv, _functions = x86_sample
+    detections = bn_adapter.scan_view(bv).detections[:3]
+    monkeypatch.setattr(bv, "undoable_transaction", None)  # older API: begin/commit only
+    assert bn_adapter.apply_tags(bv, detections) == 3
+    assert len(bv.undo_groups) == 1 and len(bv.undo_groups[0]) == 3
+    for transactional in (False, True):
+        if transactional:
+            monkeypatch.undo()
+        with pytest.raises(RuntimeError, match="tagging failed"):
+            with bn_adapter._undo_group(bv):
+                bv.add_tag(0x403010, bn_adapter.TAG_TYPE_NAME, "partial")
+                raise RuntimeError("tagging failed")
+        assert bv.reverted_undo_groups[-1] == [("data_tag", 0x403010, "partial")]
+    assert len(bv.reverted_undo_groups) == 2 and len(bv.undo_groups) == 1
+
+    class NoUndo:
+        pass
+
+    with bn_adapter._undo_group(NoUndo()):
+        pass

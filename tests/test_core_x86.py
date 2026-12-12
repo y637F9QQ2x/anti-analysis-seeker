@@ -4,6 +4,8 @@ import random
 
 import pytest
 
+from anti_analysis.core import x86
+from anti_analysis.core.errors import ScanCancelled
 from anti_analysis.core.x86 import decode_segment_access, find_segment_access_candidates
 
 
@@ -139,3 +141,80 @@ def test_agrees_with_capstone():
         assert operand.disp & 0xFFFFFFFF == decoded[1], (code.hex(), insn.op_str)
         checked += 1
     assert checked > 300
+
+
+# --------------------------------------------------------------------------
+# windowed candidate search: exactly the candidates of one search over the whole buffer
+# --------------------------------------------------------------------------
+WINDOW_ALPHABET = bytes.fromhex("64 65 66 67 F2 F3 40 48 4F A1 8B 0F B6 05 25 04 30 18 60 00 90")
+
+
+def _random_buffers(seed, count=60):
+    rng = random.Random(seed)
+    return [bytes(rng.choice(WINDOW_ALPHABET) for _ in range(rng.randrange(0, 120))) for _ in range(count)]
+
+
+@pytest.mark.parametrize("window", [1, 2, 3, 4, 5, 8, 64])
+def test_windowed_candidate_search_matches_one_search(monkeypatch, window):
+    buffers = _random_buffers("x86-%d" % window)
+    expected = [
+        (find_segment_access_candidates(data), find_segment_access_candidates(data, {0x30, 0x60}),
+         find_segment_access_candidates(data, limit=2))
+        for data in buffers
+    ]
+    assert any(full for full, _wanted, _limited in expected)
+    monkeypatch.setattr(x86, "SEARCH_WINDOW", window)
+    for data, (full, wanted, limited) in zip(buffers, expected):
+        assert find_segment_access_candidates(data) == full, (window, data.hex())
+        assert find_segment_access_candidates(data, {0x30, 0x60}) == wanted, (window, data.hex())
+        assert find_segment_access_candidates(data, limit=2) == limited, (window, data.hex())
+
+
+@pytest.mark.parametrize("split", [1, 2, 3, 4])
+def test_a_candidate_straddling_a_window_boundary_is_found_once(monkeypatch, split):
+    """The 4-byte lookahead (segment, prefix, REX, opcode) may cross the end of a window."""
+    monkeypatch.setattr(x86, "SEARCH_WINDOW", 8)
+    code = h("64 66 48 8B 04 25 30 00 00 00")  # segment prefix, operand-size prefix, REX.W, mov
+    data = b"\x90" * (8 - split) + code + b"\x90" * 8
+    assert find_segment_access_candidates(data) == [8 - split]
+
+
+class _CountingRegex:
+    """Stands in for the candidate regex and records how many bytes each call may examine."""
+
+    def __init__(self, real):
+        self.real = real
+        self.spans = []
+
+    def finditer(self, data, position=0, endpos=None):
+        end = len(data) if endpos is None else min(endpos, len(data))
+        self.spans.append(end - position)
+        return self.real.finditer(data, position, end)
+
+
+def test_every_candidate_search_examines_one_window(monkeypatch):
+    monkeypatch.setattr(x86, "SEARCH_WINDOW", 4096)
+    counting = _CountingRegex(x86._CANDIDATE_RE)
+    monkeypatch.setattr(x86, "_CANDIDATE_RE", counting)
+    data = bytes(100_000) + h("64 A1 30 00 00 00") + bytes(50_000)
+    assert find_segment_access_candidates(data) == [100_000]
+    assert max(counting.spans) <= 4096 + 3
+    assert len(counting.spans) >= 150_000 // 4096
+
+
+def test_candidate_search_polls_cancellation_per_window(monkeypatch):
+    monkeypatch.setattr(x86, "SEARCH_WINDOW", 16)
+    data = (h("64 A1 30 00 00 00") + b"\x90" * 4) * 10
+    calls = []
+
+    def cancel_after_first_window():
+        calls.append(1)
+        return len(calls) > 1
+
+    with pytest.raises(ScanCancelled):
+        find_segment_access_candidates(data, cancelled=cancel_after_first_window)
+    assert len(calls) == 2
+    expected = list(range(0, 100, 10))
+    assert find_segment_access_candidates(data) == expected
+    assert find_segment_access_candidates(data, cancelled=None) == expected
+    assert find_segment_access_candidates(data, cancelled=lambda: False) == expected

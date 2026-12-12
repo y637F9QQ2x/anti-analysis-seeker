@@ -8,7 +8,7 @@
     "python3"
   ],
   "description": "Detect anti-debug, anti-VM and anti-sandbox checks",
-  "longdescription": "",
+  "longdescription": "Statically finds anti-debug, anti-VM and anti-sandbox checks in a binary and reports them grouped by category, with a severity and a confidence for each. Nothing is executed or emulated, and no network connections are made.\n\n## Features\n\n- 33 built-in rules over four kinds of evidence: references to anti-debug APIs (imports, call sites, thunks and GetProcAddress name strings); x86/x86-64 instruction patterns such as rdtsc, cpuid hypervisor checks, int 2d, int3, ud2, the VMware backdoor port and PEB reads through FS/GS; reads of the PEB fields BeingDebugged and NtGlobalFlag, and the information classes passed to NtQueryInformationProcess and NtSetInformationThread (ProcessDebugPort, ProcessDebugObjectHandle, ProcessDebugFlags, ThreadHideFromDebugger); and VM and sandbox artifact strings (VirtualBox, VMware, QEMU, Sandboxie, Wine, Xen, Hyper-V).\n- By default, byte patterns count only where they start an instruction of an analyzed function, and detections inside library functions that Binary Ninja recognized get a lower confidence. Byte patterns are x86/x86-64 only; the API and string rules work for any architecture.\n- Optional custom rules in JSON, merged with the built-in rules.\n- Tags each detection with the Anti-Analysis tag type (one undo step) and exports the report as Markdown or JSON.\n\n## Usage\n\nUse the commands in `Plugins > Anti-Analysis Seeker`: Scan Binary, Scan Current Function, Export Report... and Remove Tags. Scans run in the background with Cancel. Settings are under `Settings > Anti-Analysis Seeker`. The README describes every rule, the custom rule format and the limitations.",
   "license": {
     "name": "MIT",
     "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
@@ -19,12 +19,12 @@
     "Windows"
   ],
   "installinstructions": {
-    "Darwin": "",
-    "Linux": "",
-    "Windows": ""
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
   },
   "dependencies": {},
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "Kazuma Matsumoto",
   "minimumbinaryninjaversion": 10601
 }

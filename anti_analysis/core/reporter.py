@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from types import MappingProxyType
 from typing import Dict, Iterable, List, Sequence
 
 from .. import __version__
@@ -12,7 +13,7 @@ REPORT_FORMAT = "anti-analysis-seeker/1"
 DEFAULT_TITLE = "Anti-Analysis Seeker Report"
 
 _BACKSLASH_ESCAPED = frozenset("\\`*_[]|~")
-_HTML_ESCAPES = {"&": "&amp;", "<": "&lt;", ">": "&gt;"}
+_HTML_ESCAPES = MappingProxyType({"&": "&amp;", "<": "&lt;", ">": "&gt;"})
 
 
 def md_escape(text: object) -> str:

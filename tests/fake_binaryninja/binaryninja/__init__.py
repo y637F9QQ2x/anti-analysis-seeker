@@ -7,6 +7,7 @@ example ``BackgroundTaskThread.start`` runs the task synchronously).
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import json
 from dataclasses import dataclass
@@ -170,9 +171,17 @@ _SETTING_TYPES = {"array", "boolean", "number", "string", "object"}
 
 
 class Settings:
+    """Dict-backed settings.
+
+    ``_values`` plays the user's settings file: like the real one it may also hold keys that
+    are not registered (for example the keys of an older plugin version).  ``_scopes`` records
+    the scope each value was last written with.
+    """
+
     _groups: Dict[str, str] = {}
     _schema: Dict[str, Dict[str, Any]] = {}
     _values: Dict[str, Any] = {}
+    _scopes: Dict[str, Any] = {}
 
     def __init__(self, instance_id: Optional[str] = None, handle: Any = None) -> None:
         self._instance_id = instance_id or "default"
@@ -195,7 +204,16 @@ class Settings:
         if props["type"] not in _SETTING_TYPES:
             return False
         self._schema[key] = props
+        self._move_aliases(key, props.get("aliases", []))
         return True
+
+    def _move_aliases(self, key: str, aliases: List[str]) -> None:
+        """Like the real core (checked with 6.0.10905): registering a setting moves a value saved
+        under one of its "aliases" (deprecated keys) to the new key, replacing any value there."""
+        for alias in aliases:
+            if alias in self._values:
+                self._values[key] = self._values.pop(alias)
+                self._scopes[key] = SettingsScope.SettingsUserScope
 
     def contains(self, key: str) -> bool:
         return key in self._schema
@@ -225,30 +243,40 @@ class Settings:
     def get_string_list(self, key: str, resource: Any = None) -> List[str]:
         return list(self._value(key, []))
 
-    def _set(self, key: str, value: Any) -> bool:
+    def _set(self, key: str, value: Any, scope: Any) -> bool:
+        if key not in self._schema:
+            return False  # like the real API: only registered settings can be written
         self._values[key] = value
+        self._scopes[key] = scope
         return True
 
     def set_bool(self, key: str, value: bool, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope) -> bool:
-        return self._set(key, bool(value))
+        return self._set(key, bool(value), scope)
 
     def set_integer(self, key: str, value: int, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope) -> bool:
-        return self._set(key, int(value))
+        return self._set(key, int(value), scope)
 
     def set_double(self, key: str, value: float, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope) -> bool:
-        return self._set(key, float(value))
+        return self._set(key, float(value), scope)
 
     def set_string(self, key: str, value: str, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope) -> bool:
-        return self._set(key, str(value))
+        return self._set(key, str(value), scope)
 
     def set_string_list(self, key: str, value: List[str], resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope) -> bool:
-        return self._set(key, list(value))
+        return self._set(key, list(value), scope)
+
+    def serialize_settings(self, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope) -> str:
+        """The stored values as a flat JSON object (only the user scope holds values here)."""
+        if scope not in (SettingsScope.SettingsAutoScope, SettingsScope.SettingsUserScope):
+            return "{}"
+        return json.dumps(self._values)
 
     @classmethod
     def reset(cls) -> None:
         cls._groups.clear()
         cls._schema.clear()
         cls._values.clear()
+        cls._scopes.clear()
 
 
 # --------------------------------------------------------------------------
@@ -589,6 +617,7 @@ class Function:
             self.function_tags.append(tag)
         else:
             self._address_tags.setdefault(addr, []).append(tag)
+        self.view._record_undo(("function_tag", addr, data))
 
     def get_tags_at(self, addr: int, arch: Any = None, auto: Optional[bool] = None) -> List[Tag]:
         return list(self._address_tags.get(addr, []))
@@ -639,6 +668,11 @@ class BinaryView:
         self._tag_types: Dict[str, TagType] = {}
         self._data_tags: Dict[int, List[Tag]] = {}
         self.reports: List[Tuple[str, str, str]] = []
+        # Undo history: every committed undo step lists the user actions made in it (fake-only).
+        self.undo_groups: List[List[Tuple[Any, ...]]] = []
+        self.reverted_undo_groups: List[List[Tuple[Any, ...]]] = []
+        self._undo_open: Optional[List[Tuple[Any, ...]]] = None
+        self._undo_serial = 0
 
     # -- raw data ------------------------------------------------------
     @property
@@ -841,6 +875,7 @@ class BinaryView:
         if tag_type is None:
             return
         self._data_tags.setdefault(addr, []).append(Tag(tag_type, data))
+        self._record_undo(("data_tag", addr, data))
 
     def get_tags_at(self, addr: int, auto: Optional[bool] = None) -> List[Tag]:
         return list(self._data_tags.get(addr, []))
@@ -855,6 +890,40 @@ class BinaryView:
         for function in self._functions:
             result.extend((addr, tag) for _arch, addr, tag in function.tags)
         return sorted(result, key=lambda item: (item[0], item[1].data))
+
+    # -- undo -------------------------------------------------------------
+    @contextlib.contextmanager
+    def undoable_transaction(self) -> Iterator[None]:
+        """Like Binary Ninja: the actions inside become one undo step; an exception reverts them."""
+        state = self.begin_undo_actions()
+        try:
+            yield
+        except BaseException:
+            self.revert_undo_actions(state)
+            raise
+        self.commit_undo_actions(state)
+
+    def begin_undo_actions(self, anonymous_allowed: bool = True) -> str:
+        self._undo_open = []
+        self._undo_serial += 1
+        return "undo-%d" % self._undo_serial
+
+    def commit_undo_actions(self, id: Optional[str] = None) -> None:
+        if self._undo_open is not None:
+            self.undo_groups.append(self._undo_open)
+        self._undo_open = None
+
+    def revert_undo_actions(self, id: Optional[str] = None) -> None:
+        if self._undo_open is not None:
+            self.reverted_undo_groups.append(self._undo_open)
+        self._undo_open = None
+
+    def _record_undo(self, action: Tuple[Any, ...]) -> None:
+        """A user action joins the open undo step; outside one it is an undo step of its own."""
+        if self._undo_open is not None:
+            self._undo_open.append(action)
+        else:
+            self.undo_groups.append([action])
 
     # -- reports ----------------------------------------------------------
     def show_markdown_report(self, title: str, contents: str, plaintext: str = "") -> None:

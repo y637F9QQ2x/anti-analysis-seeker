@@ -103,6 +103,13 @@ USED_API = [
     ("binaryview.py", "BinaryView", "add_tag", ["addr", "tag_type_name", "data", "user"]),
     ("binaryview.py", "BinaryView", "get_tags_at", ["addr"]),
     ("binaryview.py", "BinaryView", "show_markdown_report", ["title", "contents", "plaintext"]),
+    ("binaryview.py", "BinaryView", "undoable_transaction", []),
+    ("binaryview.py", "BinaryView", "begin_undo_actions", ["anonymous_allowed"]),
+    ("binaryview.py", "BinaryView", "commit_undo_actions", ["id"]),
+    ("binaryview.py", "BinaryView", "revert_undo_actions", ["id"]),
+    ("binaryview.py", "BinaryView", "arch", None),
+    ("function.py", "Function", "arch", None),
+    ("architecture.py", "Architecture", "name", None),
     ("binaryview.py", "BinaryView", "segments", None),
     ("binaryview.py", "BinaryView", "functions", None),
     ("binaryview.py", "BinaryView", "strings", None),
@@ -161,6 +168,10 @@ USED_API = [
     ("settings.py", "Settings", "get_bool", ["key"]),
     ("settings.py", "Settings", "get_integer", ["key"]),
     ("settings.py", "Settings", "get_string", ["key"]),
+    ("settings.py", "Settings", "set_bool", ["key", "value", "resource", "scope"]),
+    ("settings.py", "Settings", "set_integer", ["key", "value", "resource", "scope"]),
+    ("settings.py", "Settings", "set_string", ["key", "value", "resource", "scope"]),
+    ("settings.py", "Settings", "serialize_settings", ["resource", "scope"]),
     ("interaction.py", None, "get_save_filename_input", ["prompt", "ext", "default_name"]),
     ("log.py", None, "log_info", ["text", "logger"]),
     ("log.py", None, "log_warn", ["text", "logger"]),
@@ -207,7 +218,7 @@ def test_fake_mirrors_member(module, class_name, member, params):
         if member in annotations:
             return
         sample_attributes = {"start", "end", "name", "function", "address", "type", "data", "icon", "file",
-                             "full_name", "short_name", "progress", "cancelled", "symbol"}
+                             "full_name", "short_name", "progress", "cancelled", "symbol", "arch"}
         if not hasattr(owner, member):
             assert member in sample_attributes, "%s.%s missing in the fake" % (class_name, member)
             return
@@ -239,6 +250,18 @@ def test_fake_enums_match_real_values(name):
     assert issubclass(fake_enum, enum.Enum)
     for member in fake_enum:
         assert real.get(member.name) == member.value, (name, member.name)
+
+
+def test_the_settings_properties_used_by_the_plugin_are_documented():
+    """Every property in plugin.SETTINGS (including "aliases" for the keys of 1.0.1) is a documented one."""
+    from anti_analysis import plugin
+
+    with open(os.path.join(API_DIR, "settings.py"), encoding="utf-8") as handle:
+        source = handle.read()
+    used = {name for _key, properties in plugin.SETTINGS for name in properties}
+    assert "aliases" in used
+    for name in sorted(used):
+        assert '"%s"' % name in source, name
 
 
 def test_top_level_exports_used_by_the_plugin():

@@ -204,3 +204,51 @@ class TestScanBuffer:
             scan_buffer(5)
         with pytest.raises(ValueError):
             scan_buffer(b"", base=-1)
+
+
+class TestCapsAndCancellation:
+    def test_byte_pattern_caps_reach_the_result_notes(self, monkeypatch):
+        from anti_analysis.core import matchers
+
+        monkeypatch.setattr(matchers, "RAW_MATCH_LIMIT", 3)
+        snapshot = BinarySnapshot(regions=[CodeRegion(0x1000, h("0F 31") * 5)])
+        result = scan(snapshot, BUILTIN.filter(detection_types=["INSTRUCTION"]))
+        assert result.notes == ["ins_rdtsc: pattern 0F 31 matched more than 3 times in the region at 0x1000; "
+                                "later matches there were not examined"]
+        assert scan(sample_snapshot()).notes == []
+
+    def test_cancellation_inside_one_region_of_byte_patterns(self):
+        rdtsc = RuleSet([BUILTIN.get("ins_rdtsc")])
+        snapshot = BinarySnapshot(regions=[CodeRegion(0, h("0F 31") * 3000)])
+        examined = []
+        snapshot.instruction_filter = lambda address: examined.append(address) is None
+        calls = []
+
+        def cancel_on_third_poll():
+            calls.append(1)
+            return len(calls) >= 3
+
+        with pytest.raises(ScanCancelled):
+            scan(snapshot, rdtsc, cancelled=cancel_on_third_poll)
+        # Polls: before the scan, before the pattern, after 1024 raw matches of the only region.
+        assert len(examined) == 1024
+        snapshot.instruction_filter = None
+        assert len(scan(snapshot, rdtsc, options=ScanOptions(max_per_rule=5000)).detections) == 3000
+
+    def test_cancellation_inside_string_matching(self):
+        strings = [StringRef(0x1000 + index, "VBox%d" % index) for index in range(3000)]
+        snapshot = BinarySnapshot(strings=strings)
+        only_strings = BUILTIN.filter(detection_types=["STRING"])
+        calls = []
+        phases = []
+
+        def cancel_while_matching_strings():
+            calls.append(1)
+            return bool(phases) and phases[-1] == "matching strings" and len(calls) > 4
+
+        with pytest.raises(ScanCancelled):
+            scan(snapshot, only_strings, progress=phases.append, cancelled=cancel_while_matching_strings)
+        # Polls: before the scan, after the API and constant phases, then every 1024 strings.
+        assert phases[-1] == "matching strings" and len(calls) == 5
+        result = scan(snapshot, only_strings, options=ScanOptions(max_per_rule=5000), cancelled=lambda: False)
+        assert len(result.detections) == 3000

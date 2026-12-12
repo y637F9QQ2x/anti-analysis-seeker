@@ -1,3 +1,3 @@
 """Anti-Analysis Seeker: static detection of anti-debug, anti-VM and anti-sandbox checks."""
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"

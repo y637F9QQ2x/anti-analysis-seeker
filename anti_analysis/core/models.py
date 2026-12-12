@@ -7,7 +7,8 @@ import math
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from types import MappingProxyType
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from .errors import RuleError
 
@@ -15,7 +16,7 @@ MASK64 = (1 << 64) - 1
 
 SEVERITY_MIN = 1
 SEVERITY_MAX = 5
-SEVERITY_LABELS: Dict[int, str] = {1: "info", 2: "low", 3: "medium", 4: "high", 5: "critical"}
+SEVERITY_LABELS: Mapping[int, str] = MappingProxyType({1: "info", 2: "low", 3: "medium", 4: "high", 5: "critical"})
 
 DEFAULT_CONFIDENCE = 0.7
 MAX_RULE_NAME = 128
@@ -68,11 +69,11 @@ class Category(Enum):
         raise RuleError("unknown category " + short_repr(value))
 
 
-_CATEGORY_LABELS: Dict[str, str] = {
+_CATEGORY_LABELS: Mapping[str, str] = MappingProxyType({
     "ANTI_DEBUG": "Anti-Debug",
     "ANTI_VM": "Anti-VM",
     "ANTI_SANDBOX": "Anti-Sandbox",
-}
+})
 
 CATEGORY_ORDER = (Category.ANTI_DEBUG, Category.ANTI_VM, Category.ANTI_SANDBOX)
 
@@ -101,7 +102,10 @@ def validate_confidence(value: Any, what: str = "confidence") -> float:
     """Validate a confidence given in a rule or pattern: a finite number in (0, 1]."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise RuleError(what + " must be a number, got " + short_repr(value))
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:  # an integer too large for a float, e.g. 10**400 from a JSON file
+        raise RuleError(what + " must be in the range (0, 1], got " + short_repr(value)) from None
     if not math.isfinite(number) or not 0.0 < number <= 1.0:
         raise RuleError(what + " must be in the range (0, 1], got " + short_repr(value))
     return number
@@ -306,23 +310,27 @@ class ApiRef:
             raise ValueError("API reference kind must be one of " + ", ".join(API_REF_KINDS))
 
 
-_REGISTER_FAMILIES: Dict[str, str] = {}
-for _family, _names in (
-    ("rax", ("al", "ah", "ax", "eax", "rax")),
-    ("rbx", ("bl", "bh", "bx", "ebx", "rbx")),
-    ("rcx", ("cl", "ch", "cx", "ecx", "rcx")),
-    ("rdx", ("dl", "dh", "dx", "edx", "rdx")),
-    ("rsi", ("sil", "si", "esi", "rsi")),
-    ("rdi", ("dil", "di", "edi", "rdi")),
-    ("rbp", ("bpl", "bp", "ebp", "rbp")),
-    ("rsp", ("spl", "sp", "esp", "rsp")),
-):
-    for _name in _names:
-        _REGISTER_FAMILIES[_name] = _family
-for _number in range(8, 16):
-    for _suffix in ("", "d", "w", "b"):
-        _REGISTER_FAMILIES["r%d%s" % (_number, _suffix)] = "r%d" % _number
-del _family, _names, _name, _number, _suffix
+def _build_register_families() -> Dict[str, str]:
+    families: Dict[str, str] = {}
+    for family, names in (
+        ("rax", ("al", "ah", "ax", "eax", "rax")),
+        ("rbx", ("bl", "bh", "bx", "ebx", "rbx")),
+        ("rcx", ("cl", "ch", "cx", "ecx", "rcx")),
+        ("rdx", ("dl", "dh", "dx", "edx", "rdx")),
+        ("rsi", ("sil", "si", "esi", "rsi")),
+        ("rdi", ("dil", "di", "edi", "rdi")),
+        ("rbp", ("bpl", "bp", "ebp", "rbp")),
+        ("rsp", ("spl", "sp", "esp", "rsp")),
+    ):
+        for name in names:
+            families[name] = family
+    for number in range(8, 16):
+        for suffix in ("", "d", "w", "b"):
+            families["r%d%s" % (number, suffix)] = "r%d" % number
+    return families
+
+
+_REGISTER_FAMILIES: Mapping[str, str] = MappingProxyType(_build_register_families())
 
 
 def register_family(name: Optional[str]) -> Optional[str]:

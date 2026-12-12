@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import traceback
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import binaryninja as bn
 
@@ -20,13 +21,26 @@ from .core.scanner import DEFAULT_MAX_DETECTIONS, ScanOptions, ScanResult
 LOGGER_NAME = "AntiAnalysisSeeker"
 MENU = "Anti-Analysis Seeker"
 
-SETTINGS_GROUP = "antiAnalysisSeeker"
+SETTINGS_GROUP = "anti_analysis"
 KEY_ADD_TAGS = SETTINGS_GROUP + ".addTags"
 KEY_MIN_SEVERITY = SETTINGS_GROUP + ".minSeverity"
 KEY_MIN_CONFIDENCE = SETTINGS_GROUP + ".minConfidence"
 KEY_REQUIRE_ALIGNMENT = SETTINGS_GROUP + ".requireInstructionAlignment"
 KEY_MAX_DETECTIONS = SETTINGS_GROUP + ".maxDetections"
 KEY_CUSTOM_RULES = SETTINGS_GROUP + ".customRulesPath"
+
+# Releases up to 1.0.1 registered the same settings in the group "antiAnalysisSeeker".  Each
+# current key names its old key under "aliases" (Binary Ninja's property for deprecated keys):
+# when the setting is registered, Binary Ninja 6.0 moves a value saved under the old key to the
+# new one.  migrate_legacy_settings() is the fallback for a value still left under an old key,
+# so nobody loses a setting on upgrade.
+LEGACY_SETTINGS_GROUP = "antiAnalysisSeeker"
+
+
+def legacy_key(key: str) -> str:
+    """The key that releases up to 1.0.1 used for the current setting ``key``."""
+    return LEGACY_SETTINGS_GROUP + key[len(SETTINGS_GROUP):]
+
 
 _IGNORE = ["SettingsProjectScope", "SettingsResourceScope"]
 SETTINGS = (
@@ -36,6 +50,7 @@ SETTINGS = (
         "default": True,
         "description": "Tag every detection with the 'Anti-Analysis' tag type after a scan.",
         "ignore": _IGNORE,
+        "aliases": [legacy_key(KEY_ADD_TAGS)],
     }),
     (KEY_MIN_SEVERITY, {
         "title": "Minimum severity",
@@ -45,6 +60,7 @@ SETTINGS = (
         "maxValue": 5,
         "description": "Only run rules with at least this severity (1 = info ... 5 = critical).",
         "ignore": _IGNORE,
+        "aliases": [legacy_key(KEY_MIN_SEVERITY)],
     }),
     (KEY_MIN_CONFIDENCE, {
         "title": "Minimum confidence (percent)",
@@ -54,6 +70,7 @@ SETTINGS = (
         "maxValue": 100,
         "description": "Drop detections whose confidence is below this percentage.",
         "ignore": _IGNORE,
+        "aliases": [legacy_key(KEY_MIN_CONFIDENCE)],
     }),
     (KEY_REQUIRE_ALIGNMENT, {
         "title": "Require instruction alignment",
@@ -61,6 +78,7 @@ SETTINGS = (
         "default": True,
         "description": "Only report byte patterns that start at an instruction of an analyzed function.",
         "ignore": _IGNORE,
+        "aliases": [legacy_key(KEY_REQUIRE_ALIGNMENT)],
     }),
     (KEY_MAX_DETECTIONS, {
         "title": "Maximum detections",
@@ -70,6 +88,7 @@ SETTINGS = (
         "maxValue": 100000,
         "description": "Upper bound on the number of reported detections.",
         "ignore": _IGNORE,
+        "aliases": [legacy_key(KEY_MAX_DETECTIONS)],
     }),
     (KEY_CUSTOM_RULES, {
         "title": "Custom rules file",
@@ -79,6 +98,7 @@ SETTINGS = (
         "description": "Optional JSON rules file merged with the built-in rules (a rule with the same id "
                        "replaces the built-in one).",
         "ignore": _IGNORE,
+        "aliases": [legacy_key(KEY_CUSTOM_RULES)],
     }),
 )
 
@@ -169,11 +189,13 @@ def load_ruleset(path: str) -> Tuple[RuleSet, List[str]]:
         with open(path, "rb") as handle:
             data = handle.read(MAX_RULES_JSON_BYTES + 1)
         custom = RuleSet.from_json(data)
+        # The merge can exceed the rule-set limit too (built-in plus custom rules).
+        merged = builtin.merged(custom)
     except (OSError, ParseError) as exc:
         message = "Custom rules not loaded from " + path + ": " + str(exc)
         _log("error", message)
         return builtin, [message]
-    return builtin.merged(custom), ["Loaded %d custom rule(s) from %s" % (len(custom), path)]
+    return merged, ["Loaded %d custom rule(s) from %s" % (len(custom), path)]
 
 
 # --------------------------------------------------------------------------
@@ -338,11 +360,88 @@ def _cmd_remove_tags(bv: Any) -> None:
         _log("info", "%s: no '%s' tags to remove" % (MENU, bn_adapter.TAG_TYPE_NAME))
 
 
+_SETTERS = {"boolean": "set_bool", "number": "set_integer", "string": "set_string"}
+
+
+def _user_settings(settings: Any) -> Dict[str, Any]:
+    """The values saved in the user scope (the user's settings file); empty if unreadable."""
+    try:
+        raw = settings.serialize_settings(scope=bn.SettingsScope.SettingsUserScope)
+        data = json.loads(raw) if raw else {}
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _stored(data: Dict[str, Any], key: str) -> Tuple[bool, Any]:
+    """``(found, value)`` of ``key`` in a flat or a group-nested settings document."""
+    if key in data:
+        return True, data[key]
+    node: Any = data
+    for part in key.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return False, None
+        node = node[part]
+    return True, node
+
+
+def _migrated_value(properties: Dict[str, Any], value: Any) -> Any:
+    """``value`` converted for a setting with ``properties``, or ``None`` if it does not fit."""
+    kind = properties["type"]
+    if kind == "boolean":
+        return value if isinstance(value, bool) else None
+    if kind == "string":
+        return value if isinstance(value, str) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    # The same clamping load_config() applies to a value that is out of range.
+    return max(properties["minValue"], min(properties["maxValue"], int(value)))
+
+
+def migrate_legacy_settings(settings: Any = None) -> List[str]:
+    """Carry user values saved under the keys of releases up to 1.0.1 over to the current keys.
+
+    Binary Ninja normally does this itself through the "aliases" property; this covers a
+    value still left under an old key.  A value stored under ``antiAnalysisSeeker.<name>``
+    in the user scope is copied to ``anti_analysis.<name>`` unless that key already has a
+    user value, so running this again changes nothing.  Values of the wrong type are
+    skipped, numbers are clamped to the setting's range, and no old entry is deleted here.
+    Returns the keys that were written.
+    """
+    if settings is None:
+        settings = bn.Settings()
+    stored = _user_settings(settings)
+    written = []
+    for key, properties in SETTINGS:
+        if _stored(stored, key)[0]:
+            continue  # the user already chose a value under the current key
+        found, value = _stored(stored, legacy_key(key))
+        if not found:
+            continue
+        value = _migrated_value(properties, value)
+        if value is None:
+            _log("warn", "%s: ignored the old setting %s (unexpected value)" % (MENU, legacy_key(key)))
+            continue
+        try:
+            setter = getattr(settings, _SETTERS[properties["type"]])
+            done = setter(key, value, scope=bn.SettingsScope.SettingsUserScope)
+        except Exception:
+            done = False
+        if done:
+            written.append(key)
+    if written:
+        _log("info", "%s: kept %d setting(s) saved by an older version (%s)" % (MENU, len(written), ", ".join(written)))
+    return written
+
+
 def _register_settings() -> None:
     settings = bn.Settings()
     settings.register_group(SETTINGS_GROUP, MENU)
     for key, properties in SETTINGS:
         settings.register_setting(key, json.dumps(properties))
+    migrate_legacy_settings(settings)
 
 
 def register() -> bool:

@@ -133,6 +133,10 @@ class TestBuiltinRules:
     def test_builtin_is_cached(self):
         assert RuleSet.builtin() is RuleSet.builtin()
 
+    def test_builtin_tables_are_immutable(self):
+        assert isinstance(BUILTIN_RULES, tuple)
+        assert RuleSet.builtin().rules == list(BUILTIN_RULES)
+
 
 # --------------------------------------------------------------------------
 # rule set API
@@ -358,6 +362,25 @@ class TestLoading:
     def test_duplicate_ids_in_file(self):
         with pytest.raises(RuleError, match="duplicate rule id"):
             RuleSet.from_json(document(VALID_RULE, VALID_RULE))
+
+    @pytest.mark.parametrize("value", [10 ** 400, -(10 ** 400)])
+    def test_integer_confidence_too_large_for_a_float(self, value):
+        """json.loads accepts a 401-digit integer; float() of it raises OverflowError, which must not leak."""
+        with pytest.raises(RuleError, match="rule confidence must be in the range"):
+            RuleSet.from_json(document(dict(VALID_RULE, confidence=value)))
+
+    @pytest.mark.parametrize(
+        "detection_type, pattern",
+        [
+            ("INSTRUCTION", {"hex": "0F 31", "confidence": 10 ** 400}),
+            ("CONSTANT", {"value": 7, "confidence": 10 ** 400}),
+            ("STRING", {"text": "VBox", "confidence": 10 ** 400}),
+        ],
+    )
+    def test_huge_pattern_confidence_is_a_rule_error(self, detection_type, pattern):
+        rule = dict(VALID_RULE, detection_type=detection_type, patterns=[pattern])
+        with pytest.raises(RuleError, match="pattern confidence must be in the range"):
+            RuleSet.from_json(document(rule))
 
     def test_from_dict_rejects_other_types(self):
         with pytest.raises(RuleError):

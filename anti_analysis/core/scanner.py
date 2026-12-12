@@ -132,18 +132,25 @@ def scan(
     progress: Optional[ProgressCallback] = None,
     cancelled: Optional[CancelCallback] = None,
 ) -> ScanResult:
-    """Run all matchers over ``snapshot`` and return the filtered detections."""
+    """Run all matchers over ``snapshot`` and return the filtered detections.
+
+    ``result.notes`` names every byte-pattern cap that left matches unexamined
+    or unreported (see :meth:`BytePatternMatcher.scan`).
+    """
     rules = RuleSet.builtin() if ruleset is None else ruleset
     opts = ScanOptions() if options is None else options
     active = rules.filter(categories=opts.categories, min_severity=opts.min_severity)
     raw: List[Detection] = []
+    byte_notes: List[str] = []
 
     _check(cancelled)
     _report(progress, "matching byte patterns")
     byte_matcher = BytePatternMatcher(active.by_type(DetectionType.INSTRUCTION))
     if byte_matcher.rules:
         for region in snapshot.regions:
-            raw.extend(byte_matcher.scan(region.data, region.start, snapshot.instruction_filter))
+            raw.extend(
+                byte_matcher.scan(region.data, region.start, snapshot.instruction_filter, byte_notes, cancelled)
+            )
             _check(cancelled)
 
     _report(progress, "matching API references")
@@ -155,10 +162,11 @@ def scan(
     _check(cancelled)
 
     _report(progress, "matching strings")
-    raw.extend(StringArtifactMatcher(active.by_type(DetectionType.STRING)).match_strings(snapshot.strings))
+    raw.extend(StringArtifactMatcher(active.by_type(DetectionType.STRING)).match_strings(snapshot.strings, cancelled))
     _check(cancelled)
 
     result = finalize(raw, opts)
+    result.notes = byte_notes
     result.stats = {
         "rules": len(active),
         "regions": len(snapshot.regions),

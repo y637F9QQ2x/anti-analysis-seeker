@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import bisect
+import functools
 import re
+from types import MappingProxyType
 from typing import Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
+from .errors import ScanCancelled
 from .models import ApiRef, Detection, DetectionType, Immediate, Rule, StringRef
 from .names import is_identifier, normalize_api_name
 from .patterns import (
@@ -30,9 +33,11 @@ CHAIN_SEARCH_BUDGET = 4096
 MATCH_EXACT = "exact"
 MATCH_CASE_INSENSITIVE = "case-insensitive"
 MATCH_SUBSTRING = "substring"
-_MATCH_FACTORS = {MATCH_EXACT: 1.0, MATCH_CASE_INSENSITIVE: 0.9, MATCH_SUBSTRING: 0.6}
+_MATCH_FACTORS = MappingProxyType({MATCH_EXACT: 1.0, MATCH_CASE_INSENSITIVE: 0.9, MATCH_SUBSTRING: 0.6})
 # How much an API reference of each kind says about actual use of the API.
-_KIND_FACTORS = {"call": 1.0, "import": 0.95, "symbol": 0.85, "string": 0.7}
+_KIND_FACTORS = MappingProxyType({"call": 1.0, "import": 0.95, "symbol": 0.85, "string": 0.7})
+# Raw matches (byte patterns) or strings processed between two polls of a cancellation callback.
+CANCEL_POLL_INTERVAL = 1024
 
 _API = DetectionType.API_CALL.value
 _INS = DetectionType.INSTRUCTION.value
@@ -52,6 +57,11 @@ def _check_base(base: object) -> int:
     if isinstance(base, bool) or not isinstance(base, int) or base < 0:
         raise ValueError("base must be a non-negative integer")
     return base
+
+
+def _check_cancelled(cancelled: Optional[Callable[[], bool]]) -> None:
+    if cancelled is not None and cancelled():
+        raise ScanCancelled("scan cancelled")
 
 
 def hex_preview(data: bytes, limit: int = MAX_DETAIL_BYTES) -> str:
@@ -116,14 +126,36 @@ class BytePatternMatcher:
         data: object,
         base: int = 0,
         accept: Optional[Callable[[int], bool]] = None,
+        notes: Optional[List[str]] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
     ) -> List[Detection]:
+        """Detections of every rule in ``data`` (the bytes at virtual address ``base``).
+
+        Each pattern examines at most ``RAW_MATCH_LIMIT`` raw matches and each
+        rule reports at most ``max_matches_per_rule`` matches.  When ``notes`` is
+        given, a line is appended whenever one of these caps leaves later matches
+        unexamined or unreported.  ``cancelled`` is polled before each pattern and
+        every ``CANCEL_POLL_INTERVAL`` raw matches; :class:`ScanCancelled` is
+        raised when it returns true.
+        """
         buffer = _as_bytes(data)
         base = _check_base(base)
+        raw_limit = RAW_MATCH_LIMIT
         results: List[Detection] = []
         for rule, specs in self._entries:
             spans: List[Tuple[int, int, int, BytePatternSpec]] = []
             for order, spec in enumerate(specs):
-                for start, end in spec.pattern.finditer(buffer, RAW_MATCH_LIMIT):
+                _check_cancelled(cancelled)
+                for count, (start, end) in enumerate(spec.pattern.finditer(buffer, raw_limit + 1)):
+                    if count == raw_limit:
+                        if notes is not None:
+                            notes.append(
+                                "%s: pattern %s matched more than %d times in the region at %#x; "
+                                "later matches there were not examined" % (rule.id, spec.pattern.text, raw_limit, base)
+                            )
+                        break
+                    if count and not count % CANCEL_POLL_INTERVAL:
+                        _check_cancelled(cancelled)
                     if accept is not None and not accept(base + start):
                         continue
                     spans.append((start, order, end, spec))
@@ -141,6 +173,13 @@ class BytePatternMatcher:
                 results.append(Detection(base + start, rule, detail, confidence, "bytes"))
                 emitted += 1
                 if emitted >= self.max_matches_per_rule:
+                    # Spans are sorted by start: a later one that would have been reported exists
+                    # exactly when the last span starts at or after the end of this match.
+                    if notes is not None and spans[-1][0] >= last_end:
+                        notes.append(
+                            "%s: only the first %d matches in the region at %#x were reported; "
+                            "later matches there were not" % (rule.id, self.max_matches_per_rule, base)
+                        )
                     break
         return results
 
@@ -454,7 +493,6 @@ def _find_call(
 # --------------------------------------------------------------------------
 # Strings
 # --------------------------------------------------------------------------
-_STRING_REGEX_CACHE: Dict[int, Tuple["re.Pattern[bytes]", "re.Pattern[bytes]"]] = {}
 # Bytes one regex call of the string extraction examines (plus what a string
 # reaching past them needs).  Python's regex engine holds the GIL for a whole
 # call, and a buffer without strings is one long call otherwise.
@@ -465,14 +503,11 @@ _ASCII_RUN = re.compile(rb"[\x20-\x7e\t]*")
 _UTF16_RUN = re.compile(rb"(?:[\x20-\x7e\t]\x00)*")
 
 
+@functools.lru_cache(maxsize=256)
 def _string_regexes(min_length: int) -> Tuple["re.Pattern[bytes]", "re.Pattern[bytes]"]:
-    cached = _STRING_REGEX_CACHE.get(min_length)
-    if cached is None:
-        ascii_re = re.compile(rb"[\x20-\x7e\t]{%d,}" % min_length)
-        utf16_re = re.compile(rb"(?:[\x20-\x7e\t]\x00){%d,}" % min_length)
-        cached = (ascii_re, utf16_re)
-        _STRING_REGEX_CACHE[min_length] = cached
-    return cached
+    ascii_re = re.compile(rb"[\x20-\x7e\t]{%d,}" % min_length)
+    utf16_re = re.compile(rb"(?:[\x20-\x7e\t]\x00){%d,}" % min_length)
+    return ascii_re, utf16_re
 
 
 def _runs(
@@ -637,9 +672,16 @@ class StringArtifactMatcher:
     def rules(self) -> List[Rule]:
         return [rule for rule, _specs in self._entries]
 
-    def match_strings(self, strings: Iterable[StringRef]) -> List[Detection]:
+    def match_strings(
+        self,
+        strings: Iterable[StringRef],
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> List[Detection]:
+        """Detections for ``strings``.  ``cancelled`` is polled every ``CANCEL_POLL_INTERVAL`` strings."""
         results: List[Detection] = []
-        for ref in strings:
+        for count, ref in enumerate(strings):
+            if count and not count % CANCEL_POLL_INTERVAL:
+                _check_cancelled(cancelled)
             if not isinstance(ref, StringRef):
                 raise TypeError("expected StringRef, got " + type(ref).__name__)
             value = ref.value[: self.max_string_length]

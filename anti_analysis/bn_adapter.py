@@ -7,8 +7,9 @@ logic lives in :mod:`.core`.
 from __future__ import annotations
 
 import bisect
+import contextlib
 import dataclasses
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 import binaryninja as bn
 
@@ -19,7 +20,7 @@ from .core.models import ApiRef, BinarySnapshot, CodeRegion, Detection, Detectio
 from .core.names import normalize_api_name
 from .core.rules import RuleSet
 from .core.scanner import HARD_MAX_DETECTIONS, ScanOptions, ScanResult, finalize, scan
-from .core.x86 import find_segment_access_candidates
+from .core.x86 import MAX_CANDIDATES, find_segment_access_candidates
 
 TAG_TYPE_NAME = "Anti-Analysis"
 TAG_ICON = "AA"
@@ -56,6 +57,8 @@ _STRING_ENCODINGS = {
 }
 _IMPORT_SYMBOL_TYPES = ("ImportAddressSymbol", "ImportedFunctionSymbol", "ExternalSymbol")
 _FUNCTION_SYMBOL_TYPES = ("FunctionSymbol", "LibraryFunctionSymbol")
+# Architectures whose encodings the INSTRUCTION rules and the FS/GS read search describe.
+_X86_ARCHITECTURES = frozenset({"x86", "x86_16", "x86_64"})
 
 ProgressCallback = Callable[[str], None]
 CancelCallback = Callable[[], bool]
@@ -113,6 +116,26 @@ def _check(cancelled: Optional[CancelCallback]) -> None:
 def _report(progress: Optional[ProgressCallback], text: str) -> None:
     if progress is not None:
         progress(text)
+
+
+def _note(notes: Optional[List[str]], text: str) -> None:
+    if notes is not None:
+        notes.append(text)
+
+
+def _architecture_name(bv: Any, function: Any = None) -> Optional[str]:
+    """Name of the architecture of ``function`` (when given) or of ``bv``; ``None`` when unknown."""
+    owner = function if function is not None else bv
+    try:
+        name = getattr(owner.arch, "name", None)
+    except Exception:
+        return None
+    return name if isinstance(name, str) and name else None
+
+
+def _is_x86(name: Optional[str]) -> bool:
+    """True for the x86 family.  A view without a known architecture (raw data) is treated as x86."""
+    return name is None or name in _X86_ARCHITECTURES
 
 
 def convert_tokens(tokens: Iterable[Any]) -> List[Tuple[str, str, int]]:
@@ -187,10 +210,16 @@ class InstructionIndex:
     def _decode_range(self, block: Any, low: int, high: int) -> List[Tuple[int, Any]]:
         """Decode the instructions of ``block`` that start in ``[low, high)`` directly.
 
-        Iterating a ``BasicBlock`` always starts at the block start, so the part of
-        a very long block past the cached instructions is decoded with the block's
-        architecture, beginning at the instruction that contains ``low``.
+        Iterating a ``BasicBlock`` always starts at the block start, so a window is
+        decoded with the block's architecture, beginning at the instruction that
+        contains ``low``.  Returns ``[]`` when the block cannot be decoded that way.
         """
+        decoded = self._decode_window(block, low, high)
+        return [] if decoded is None else decoded
+
+    def _decode_window(self, block: Any, low: int, high: int) -> Optional[List[Tuple[int, Any]]]:
+        """Like :meth:`_decode_range`, but ``None`` when the block cannot be decoded directly
+        (no usable architecture, or no instruction of the block contains the window start)."""
         start, end = max(low, block.start), min(high, block.end)
         if start >= end:
             return []
@@ -199,9 +228,9 @@ class InstructionIndex:
             width = arch.max_instr_length
             found, address = block.get_instruction_containing_address(start)
         except Exception:
-            return []
+            return None
         if not found or not isinstance(address, int) or not isinstance(width, int) or width <= 0:
-            return []
+            return None
         decoded: List[Tuple[int, Any]] = []
         while address < end and len(decoded) < MAX_WINDOW:
             try:
@@ -275,13 +304,18 @@ class InstructionIndex:
     def _instructions_in(self, address: int, low: int, high: int, function_start: Optional[int]) -> List[Tuple[int, Any]]:
         found: Dict[int, Any] = {}
         for block in self._window_blocks(address, low, high, function_start):
-            for start, tokens in self.instructions(block):
-                if low <= start < high:
-                    found.setdefault(start, tokens)
-            reached = self._reached.get((block.start, block.end), block.end)
-            if reached < min(high, block.end):
-                for start, tokens in self._decode_range(block, max(low, reached), high):
-                    found.setdefault(start, tokens)
+            decoded: Optional[List[Tuple[int, Any]]] = None
+            if callable(getattr(block, "get_instruction_containing_address", None)):
+                # Only the window is decoded: a seed in a long block must not decode (and cache)
+                # every instruction from the block start.
+                decoded = self._decode_window(block, low, high)
+            if decoded is None:
+                decoded = [(start, tokens) for start, tokens in self.instructions(block) if low <= start < high]
+                reached = self._reached.get((block.start, block.end), block.end)
+                if reached < min(high, block.end):
+                    decoded.extend(self._decode_range(block, max(low, reached), high))
+            for start, tokens in decoded:
+                found.setdefault(start, tokens)
         return sorted(found.items(), key=lambda item: item[0])
 
     def instructions_after(self, address: int, length: int, function_start: Optional[int] = None) -> List[Tuple[int, Any]]:
@@ -443,18 +477,32 @@ def collect_immediates(
     call_sites: Sequence[CallSite],
     function_start: Optional[int] = None,
     cancelled: Optional[CancelCallback] = None,
+    notes: Optional[List[str]] = None,
+    segment_reads: bool = True,
 ) -> List[Immediate]:
     """Disassemble only where CONSTANT rules can match.
 
     * before calls to APIs named in ``near_api`` constraints, and
-    * after FS/GS absolute reads of the displacements used by segment anchors.
+    * after FS/GS absolute reads of the displacements used by segment anchors
+      (an x86 encoding search, skipped when ``segment_reads`` is false).
+
+    ``notes`` (optional) receives a line for every limit that left something
+    unexamined: windows wider than MAX_WINDOW, MAX_CANDIDATES and MAX_SEEDS.
     """
     if not ruleset.by_type(DetectionType.CONSTANT):
         return []
-    window = min(max(ruleset.max_constant_window(), 1), MAX_WINDOW)
-    forward = min(window * (_chain_length(ruleset) + 1), MAX_WINDOW)
+    widest = ruleset.max_constant_window()
+    chain = _chain_length(ruleset)
+    window = min(max(widest, 1), MAX_WINDOW)
+    forward = min(window * (chain + 1), MAX_WINDOW)
+    if widest > MAX_WINDOW or window * (chain + 1) > MAX_WINDOW:
+        _note(
+            notes,
+            "CONSTANT rules with a window above %d bytes are matched only within %d bytes of call sites "
+            "and FS/GS reads" % (MAX_WINDOW, MAX_WINDOW),
+        )
     near = ruleset.near_api_names()
-    displacements = ruleset.segment_anchor_values()
+    displacements = ruleset.segment_anchor_values() if segment_reads else set()
     visited: Set[int] = set()
     immediates: List[Immediate] = []
 
@@ -474,7 +522,17 @@ def collect_immediates(
     if displacements:
         seeds = 0
         for region in regions:
-            for offset in find_segment_access_candidates(region.data, displacements):
+            candidates = find_segment_access_candidates(region.data, displacements, MAX_CANDIDATES + 1, cancelled)
+            if len(candidates) > MAX_CANDIDATES:
+                candidates = candidates[:MAX_CANDIDATES]
+                _note(
+                    notes,
+                    "FS/GS reads: more than %d candidates in the region at %#x; later ones were not examined"
+                    % (MAX_CANDIDATES, region.start),
+                )
+            for count, offset in enumerate(candidates):
+                if count % 256 == 0:
+                    _check(cancelled)
                 if seeds >= MAX_SEEDS:
                     break
                 address = region.start + offset
@@ -488,6 +546,14 @@ def collect_immediates(
                     take(index.instructions_after(address, forward, owner))
                     break
             _check(cancelled)
+            if seeds >= MAX_SEEDS:
+                # Saturated: searching the remaining regions for candidates would be wasted work.
+                _note(
+                    notes,
+                    "FS/GS reads: only the first %d aligned reads were followed; later PEB/TEB checks may be missed"
+                    % MAX_SEEDS,
+                )
+                break
     return immediates
 
 
@@ -512,8 +578,12 @@ def build_snapshot(
     require_alignment: bool = True,
     progress: Optional[ProgressCallback] = None,
     cancelled: Optional[CancelCallback] = None,
+    segment_reads: bool = True,
 ) -> Tuple[BinarySnapshot, List[str], Optional[List[Range]]]:
-    """Collect everything the core scanner needs from ``bv``."""
+    """Collect everything the core scanner needs from ``bv``.
+
+    ``segment_reads=False`` skips the x86 FS/GS read search (see :func:`collect_immediates`).
+    """
     notes: List[str] = []
     index = InstructionIndex(bv)
     scope = function_ranges(function) if function is not None else None
@@ -538,7 +608,7 @@ def build_snapshot(
     _check(cancelled)
 
     _report(progress, "collecting instruction operands")
-    immediates = collect_immediates(index, ruleset, regions, call_sites, scope_start, cancelled)
+    immediates = collect_immediates(index, ruleset, regions, call_sites, scope_start, cancelled, notes, segment_reads)
 
     instruction_filter = None
     if require_alignment:
@@ -619,11 +689,23 @@ def scan_view(
 
     The limits of ``options`` count reported evidence only: they are applied after
     out-of-scope evidence was dropped and confidences were adjusted.
+
+    The INSTRUCTION rules and the FS/GS read search describe x86 encodings: on
+    another architecture they are skipped, and the notes say so.
     """
     rules = RuleSet.builtin() if ruleset is None else ruleset
     opts = ScanOptions() if options is None else options
     active = rules.filter(categories=opts.categories, min_severity=opts.min_severity)
-    snapshot, notes, scope = build_snapshot(bv, active, function, require_alignment, progress, cancelled)
+    arch_notes: List[str] = []
+    architecture = _architecture_name(bv, function)
+    x86 = _is_x86(architecture)
+    if not x86 and active.by_type(DetectionType.INSTRUCTION):
+        instruction = DetectionType.INSTRUCTION.value
+        active = RuleSet([rule for rule in active if rule.detection_type != instruction], validate=False)
+        arch_notes.append("Byte-pattern rules skipped: architecture %s is not x86" % architecture)
+    snapshot, notes, scope = build_snapshot(
+        bv, active, function, require_alignment, progress, cancelled, segment_reads=x86
+    )
     # Post-processing drops strings referenced outside a scanned function and, with a minimum
     # confidence, down-weighted evidence.  Only when it cannot drop anything is the per-rule limit
     # (lowest addresses first) exact before it; it is applied early then, to bound the work.  The
@@ -635,12 +717,14 @@ def scan_view(
         max_detections=HARD_MAX_DETECTIONS,
     )
     result = scan(snapshot, active, early, progress, cancelled)
+    # Chunks of one range overlap: count every scanned code byte once.
+    result.stats["bytes"] = sum(end - start for start, end in _merge_ranges((r.start, r.end) for r in snapshot.regions))
     _report(progress, "checking references")
     final = finalize(_post_process(bv, result.detections, scope, opts.min_confidence, cancelled), opts)
     for rule_id, count in final.truncated.items():
         result.truncated[rule_id] = result.truncated.get(rule_id, 0) + count
     result.detections = final.detections
-    result.notes = notes + result.notes
+    result.notes = arch_notes + notes + result.notes
     return result
 
 
@@ -667,27 +751,50 @@ def _has_tag(tags: Iterable[Any], type_name: str, data: str) -> bool:
     return False
 
 
+@contextlib.contextmanager
+def _undo_group(bv: Any) -> Iterator[None]:
+    """Make the edits inside one undo step; an exception inside reverts them."""
+    transaction = getattr(bv, "undoable_transaction", None)
+    if callable(transaction):
+        with transaction():
+            yield
+        return
+    begin = getattr(bv, "begin_undo_actions", None)
+    state = begin() if callable(begin) else None
+    try:
+        yield
+    except BaseException:
+        revert = getattr(bv, "revert_undo_actions", None)
+        if callable(revert):
+            revert(state)
+        raise
+    commit = getattr(bv, "commit_undo_actions", None)
+    if callable(commit):
+        commit(state)
+
+
 def apply_tags(bv: Any, detections: Sequence[Detection], type_name: str = TAG_TYPE_NAME, icon: str = TAG_ICON) -> int:
-    """Tag each detection address once; returns the number of tags added."""
+    """Tag each detection address once, as one undo step; returns the number of tags added."""
     if not detections:
         return 0
     if bv.get_tag_type(type_name) is None:
         bv.create_tag_type(type_name, icon)
     added = 0
-    for detection in detections:
-        data = tag_text(detection)
-        address = detection.offset
-        functions = _safe_list(lambda: bv.get_functions_containing(address))
-        if functions:
-            function = functions[0]
-            if _has_tag(_safe_list(lambda: function.get_tags_at(address)), type_name, data):
-                continue
-            function.add_tag(type_name, data, address)
-        else:
-            if _has_tag(_safe_list(lambda: bv.get_tags_at(address)), type_name, data):
-                continue
-            bv.add_tag(address, type_name, data)
-        added += 1
+    with _undo_group(bv):
+        for detection in detections:
+            data = tag_text(detection)
+            address = detection.offset
+            functions = _safe_list(lambda: bv.get_functions_containing(address))
+            if functions:
+                function = functions[0]
+                if _has_tag(_safe_list(lambda: function.get_tags_at(address)), type_name, data):
+                    continue
+                function.add_tag(type_name, data, address)
+            else:
+                if _has_tag(_safe_list(lambda: bv.get_tags_at(address)), type_name, data):
+                    continue
+                bv.add_tag(address, type_name, data)
+            added += 1
     return added
 
 

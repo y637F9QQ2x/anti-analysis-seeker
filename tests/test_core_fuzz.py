@@ -55,7 +55,7 @@ def random_text(rng, max_length=48):
     pools = [
         string.printable,
         "VBoxVMwareQEMUSandboxSbiedllWineXenHyper-VVirtual _-.:!@",
-        "\x00\x01\x7f​éİ☃\U00010400\ud800￿",
+        "\x00\x01\x7f\u200béİ☃\U00010400\ud800￿",
     ]
     return "".join(rng.choice(rng.choice(pools)) for _ in range(rng.randint(0, max_length)))
 
@@ -355,7 +355,8 @@ def test_fuzz_rule_json_text_mutations():
 def _random_json_value(rng, depth=0):
     roll = rng.random()
     if depth > 3 or roll < 0.25:
-        return rng.choice([None, True, False, 0, -1, 7, 2 ** 70, 1.5, float("1e308"), "", "x", "VBox", "0F 31", "fs"])
+        return rng.choice([None, True, False, 0, -1, 7, 2 ** 70, 1.5, float("1e308"), 10 ** 400, -(10 ** 400), "", "x",
+                           "VBox", "0F 31", "fs"])
     if roll < 0.5:
         return [_random_json_value(rng, depth + 1) for _ in range(rng.randint(0, 3))]
     if roll < 0.75:

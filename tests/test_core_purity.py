@@ -150,3 +150,11 @@ def test_root_init_has_the_required_guard():
     handler = tree.body[0].handlers[0]
     assert isinstance(handler.type, ast.Name) and handler.type.id == "ImportError"
     assert "from .anti_analysis.plugin import register as _r" in source
+    # Only a missing Binary Ninja (or an import outside a package) is tolerated; every other
+    # ImportError inside the plugin package is re-raised so it reaches Binary Ninja's log.
+    assert handler.name == "_exc"
+    assert len(handler.body) == 1 and isinstance(handler.body[0], ast.If)
+    guard = handler.body[0]
+    assert len(guard.body) == 1 and isinstance(guard.body[0], ast.Raise) and guard.body[0].exc is None
+    assert not guard.orelse
+    assert ast.unparse(guard.test) == "__package__ and (_exc.name or '').partition('.')[0] != 'binaryninja'"

@@ -25,14 +25,23 @@ inside functions, a data tag elsewhere. Scanning again does not duplicate existi
 
 Find these under **Settings > Anti-Analysis Seeker**:
 
-| Key | Default | Meaning |
-|---|---|---|
-| `antiAnalysisSeeker.addTags` | `true` | Tag detections after a scan |
-| `antiAnalysisSeeker.minSeverity` | `1` | Only run rules with at least this severity (1 info, 2 low, 3 medium, 4 high, 5 critical) |
-| `antiAnalysisSeeker.minConfidence` | `0` | Drop detections below this confidence (percent) |
-| `antiAnalysisSeeker.requireInstructionAlignment` | `true` | Only report byte patterns that start at an instruction of an analyzed function |
-| `antiAnalysisSeeker.maxDetections` | `5000` | Upper bound on reported detections (most severe kept) |
-| `antiAnalysisSeeker.customRulesPath` | empty | Optional JSON rules file merged with the built-in rules |
+| Key | Title | Default | Meaning |
+|---|---|---|---|
+| `anti_analysis.addTags` | Add tags | `true` | Tag detections after a scan |
+| `anti_analysis.minSeverity` | Minimum severity | `1` | Only run rules with at least this severity (1 info, 2 low, 3 medium, 4 high, 5 critical) |
+| `anti_analysis.minConfidence` | Minimum confidence (percent) | `0` | Drop detections below this confidence (percent) |
+| `anti_analysis.requireInstructionAlignment` | Require instruction alignment | `true` | Only report byte patterns that start at an instruction of an analyzed function |
+| `anti_analysis.maxDetections` | Maximum detections | `5000` | Upper bound on reported detections (most severe kept) |
+| `anti_analysis.customRulesPath` | Custom rules file | empty | Optional JSON rules file merged with the built-in rules |
+
+Versions up to 1.0.1 stored these settings under `antiAnalysisSeeker.<name>` (for example
+`antiAnalysisSeeker.addTags`). Each setting declares its old key as an alias, so when the
+plugin loads, Binary Ninja moves a value you saved under an old key to the new key, and
+upgrading keeps your settings. If a value is still left under an old key, the plugin copies
+it to the new key itself, unless the new key already has a value of yours. A value of the
+wrong type is ignored, and a number outside the allowed range is clamped. After the move
+the values exist only under the new keys, so an older version of the plugin would start
+from its defaults again.
 
 ## Built-in rules (33)
 
@@ -93,8 +102,8 @@ must use the register that the previous step loaded. Without this, unrelated ari
 such as `lea r8, [r14*2+2]` right after a PEB load would count as a BeingDebugged check.
 
 The argument rules ignore comparisons such as `cmp edx, 7`. They accept the `lea` form
-because compilers materialize small constants that way. Windows' own
-CheckRemoteDebuggerPresent passes `lea edx, [rbx+7]`.
+because compilers sometimes materialize a small constant that way, for example
+`lea edx, [rbx+7]` when `rbx` is known to be zero.
 
 To stay fast, the adapter doesn't disassemble the whole binary. It only disassembles
 instructions in two places:
@@ -113,7 +122,7 @@ That includes branch targets, not only fall-through code.
 | `str_vmware` | VMware, vmtoolsd, vmhgfs, vmmouse | 3 |
 | `str_qemu` | QEMU, KVMKVMKVM | 3 |
 | `str_virtual` | the word "Virtual" (excludes phrases such as "pure virtual", "virtual memory") | 1 |
-| `str_sandbox` | Sandbox (excludes "no-sandbox") | 2 |
+| `str_sandbox` | Sandbox (excludes "no-sandbox", "disable-sandbox") | 2 |
 | `str_sandboxie` | Sbiedll, SbieSvc, SbieDrv | 4 |
 | `str_wine` | wine_get_version, wine_get_unix_file_name, wine_get_host_version, the word "Wine" | 3 |
 | `str_xen` | the word "Xen", XenVMM, xenservice, xenevtchn | 3 |
@@ -139,11 +148,18 @@ Known limitations:
 - **Some rules also fire on benign code.** Compilers and runtimes emit `int3`, `ud2`,
   `cpuid`, `rdtsc` and timing APIs. These rules therefore have low severity and confidence.
   Generic words like "Virtual" and "Sandbox" are weak indicators.
-- **Byte patterns are x86/x86-64 encodings.** The API and string rules work for any
+- **Byte patterns are x86/x86-64 encodings.** On a view (or function) of another
+  architecture, the byte-pattern rules and the search for FS/GS reads are skipped, and the
+  report notes the skipped byte-pattern rules. The API and string rules work for any
   architecture.
 - **Results depend on Binary Ninja's analysis.** With instruction alignment enabled, bytes
   outside analyzed functions are not reported. A binary without any analyzed functions is
   scanned without the alignment check, and the report says so.
+- **The work per scan is capped.** Code is read in chunks of 64 MiB. In each chunk, a byte
+  pattern examines at most 100,000 raw matches and a rule reports at most 10,000 matches;
+  the FS/GS read search examines at most 100,000 candidates per chunk and follows at most
+  20,000 aligned reads in total. When a cap is hit, the report notes it, because checks
+  after that point may be missed.
 
 ## Custom rules
 
@@ -181,14 +197,16 @@ Every rule needs these fields:
 `confidence` is optional. It must be in (0, 1] and defaults to 0.7.
 
 Unknown keys, duplicate ids, duplicate JSON keys and NaN/Infinity are rejected. Files over
-1 MiB are rejected too. When a custom file is invalid, the report says why and the scan
+1 MiB are rejected too, and so is a file that would make the built-in and custom rules
+together exceed 1024 rules. When a custom file is invalid, the report says why and the scan
 continues with the built-in rules.
 
 Pattern formats:
 
 - **`API_CALL`**: an API name string.
 - **`INSTRUCTION`**: a hex pattern string, or `{"hex": "...", "isolated": true, "confidence": 0.5}`.
-  The syntax is a subset of YARA hex strings:
+  The syntax is a small subset of [YARA](https://github.com/VirusTotal/yara)'s hex strings,
+  implemented from YARA's public documentation:
   - `0F` is a byte.
   - `??` and `4?` / `?4` are wildcards (a whole byte or one nibble).
   - `[n]` and `[n-m]` are jumps of at most 64 bytes, up to four per pattern.
@@ -207,7 +225,9 @@ Pattern formats:
   - `same_register`: needs `after`. Each item must use the register written by the
     previous one.
   - `near_api`: a call to one of these names must follow the value
-  - `window`: bytes, 1-4096, default 64
+  - `window`: bytes, 1-4096, default 64. Inside Binary Ninja, only 512 bytes around each
+    call site or FS/GS read are disassembled, and the report notes when the windows of the
+    CONSTANT rules need more than that.
   - `confidence`
 - **`STRING`**: a string (case-insensitive substring), or
   `{"text": "...", "word": true, "case_sensitive": false, "exclude": ["..."], "confidence": 0.5}`.
@@ -231,8 +251,40 @@ Pattern formats:
 
 ## Installation
 
-Copy or clone this directory into your Binary Ninja user plugin folder. The folder name
-does not matter. There are no dependencies beyond the Python standard library.
+Install via the Extension Manager (**Plugins > Manage Extensions**) once the plugin is
+listed there, or clone this repository into the Binary Ninja user plugin folder. The folder
+name does not matter. There are no dependencies beyond the Python standard library.
+
+## Prior art
+
+This plugin is a modest, independent helper that covers only part of what the projects
+below do. Their authors did the work that made these techniques widely understood, and we
+are sincerely grateful to them for sharing it openly.
+
+- [AntiDebugSeeker](https://github.com/LAC-Japan/IDA_Plugin_AntiDebugSeeker) by LAC Co., Ltd.
+  (BSD-3-Clause), with its [Ghidra version](https://github.com/LAC-Japan/Ghidra_AntiDebugSeeker),
+  finds potential anti-debugging techniques in IDA Pro and Ghidra from a rule file and
+  describes each technique it finds. It inspired this plugin, whose name echoes it.
+- [capa](https://github.com/mandiant/capa) by Mandiant (Apache-2.0) identifies the
+  capabilities of a program, anti-analysis techniques among many others, and can use
+  Binary Ninja as its analysis backend. Its scope is far wider than this plugin's.
+- [al-khaser](https://github.com/ayoubfaouzi/al-khaser) by its contributors (GPL-2.0) and
+  [pafish](https://github.com/a0rtega/pafish) by Alberto Ortega and contributors (GPL-3.0)
+  are test programs that perform many of these checks; they are valuable catalogs of the
+  techniques.
+- [YARA](https://github.com/VirusTotal/yara) by VirusTotal (BSD-3-Clause) defines the hex
+  string syntax from which the `INSTRUCTION` patterns borrow a small part.
+
+No code from these projects is used; this implementation follows the public documentation
+of the techniques, the Intel 64 and IA-32 Architectures Software Developer's Manual for the
+x86 encodings, and the public YARA documentation for the hex pattern syntax.
+No rule files from these projects are used either: the 33 built-in rules were written for
+this plugin. This plugin is not affiliated with or endorsed by LAC Co., Ltd., Mandiant,
+VirusTotal or the authors of al-khaser and pafish.
+
+When it is installed, [Capstone](https://github.com/capstone-engine/capstone) by
+Nguyen Anh Quynh (BSD-3-Clause) serves one optional test as a reference disassembler for
+the FS/GS decoder. It is not bundled, and the plugin does not use it.
 
 ## Development
 
@@ -243,9 +295,27 @@ anti_analysis/plugin.py       commands, settings, background task
 tests/                pytest suite; tests/fake_binaryninja provides a stand-in API
 ```
 
-To run the tests, use `python -m pytest tests/ -v`. For coverage, use
-`python -m pytest --cov` (needs `pytest-cov`). The `[tool.coverage]` settings in
-`pyproject.toml` fail the run if core coverage drops below 90%.
+`tests/fake_binaryninja` was written for these tests. It mirrors only the names, parameters
+and enum values of the parts of the Binary Ninja Python API (MIT, Vector 35 Inc.) that the
+plugin uses.
+
+Run the tests the way CI does (Python 3.10 to 3.13):
+
+```
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
+```
+
+`python -m coverage report` fails if the line and branch coverage of `anti_analysis/core`
+drops below 90% (`fail_under` in `pyproject.toml`).
+
+Optional, machine-dependent checks:
+
+| Variable or package | Effect |
+|---|---|
+| `BN_PYTHON_DIR` | The `python` directory of a Binary Ninja installation, for `tests/test_bn_api_conformance.py`. Without it the usual install locations are searched, and the test is skipped when none is found. |
+| `capstone` (Python package) | When installed, `tests/test_core_x86.py` cross-checks the FS/GS decoder against it. |
 
 What has been verified:
 
@@ -264,13 +334,23 @@ What has been verified:
 - **Real code:** during development the core rules were also run on real Windows DLLs. A
   pefile/capstone stand-in for Binary Ninja was used; that harness is not part of this
   repository. This is what led to the register checks, the `lea` argument form and the
-  branch-target handling described above.
+  branch-target handling described above. Nothing from those DLLs is included: every test
+  fixture is synthetic, written for these tests.
 - **Python versions:** the suite passes on Python 3.10, 3.11, 3.12, 3.13 (the version
   bundled with Binary Ninja 6.0) and 3.14. Python 3.10 syntax compatibility is also
   checked statically.
-- **Not yet verified:** the plugin has not been run in the Binary Ninja UI. Only the
-  settings schema was checked against the Binary Ninja 6.0 core.
+- **Real Binary Ninja load:** a headless import check with the Binary Ninja 6.0 Python API
+  loads the plugin and reaches the registration of its settings and commands.
+- **Settings upgrade:** with the Binary Ninja 6.0 core and a separate, temporary user
+  folder, registering the settings moved values saved under the old keys to the new keys,
+  and the plugin's own copy worked when the aliases were left out.
+- **Not yet verified:** the plugin has not been run in the Binary Ninja UI.
 
 ## License
+
+No third-party code or data is bundled, with one exception:
+`.github/workflows/release.yml` is the release workflow template of Vector35's
+[sample_plugin](https://github.com/Vector35/sample_plugin) (MIT License), copied unmodified
+as its header invites plugin authors to do.
 
 MIT, see [LICENSE](LICENSE).

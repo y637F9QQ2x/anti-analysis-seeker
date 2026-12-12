@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import json
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Union
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from .errors import ParseError, RuleError
 from .models import (
@@ -32,23 +33,23 @@ _INS = DetectionType.INSTRUCTION.value
 _CON = DetectionType.CONSTANT.value
 _STR = DetectionType.STRING.value
 
-_NTQIP = ["NtQueryInformationProcess", "ZwQueryInformationProcess"]
-_NTSIT = ["NtSetInformationThread", "ZwSetInformationThread"]
+_NTQIP = ("NtQueryInformationProcess", "ZwQueryInformationProcess")
+_NTSIT = ("NtSetInformationThread", "ZwSetInformationThread")
 # ModRM bytes selecting "register <- [disp32]" for the eight 32-bit registers,
 # and "register <- [SIB: disp32]" for the 64-bit forms.
 _MODRM_DISP32 = "(05|0D|15|1D|25|2D|35|3D)"
 _MODRM_SIB = "(04|0C|14|1C|24|2C|34|3C)"
 _MODRM_EAX_DISP8 = "(40|48|50|58|70|78)"
 # Instructions that read the BeingDebugged byte (``lea`` only computes an address).
-_READS = ["mov", "movzx", "movsx", "cmp", "test", "and", "or", "xor", "add", "sub", "push", "bt"]
-_FLAG_TESTS = ["and", "test", "cmp"]
+_READS = ("mov", "movzx", "movsx", "cmp", "test", "and", "or", "xor", "add", "sub", "push", "bt")
+_FLAG_TESTS = ("and", "test", "cmp")
 
 
-def _argument(value: int, apis: List[str]) -> List[dict]:
+def _argument(value: int, apis: Sequence[str]) -> List[dict]:
     """Patterns for an argument constant set up shortly before a call.
 
-    Compilers emit ``push 7`` / ``mov edx, 7``, or ``lea edx, [rbx+7]`` when a
-    register is known to be zero (as in KernelBase's CheckRemoteDebuggerPresent).
+    Compilers emit ``push 7`` / ``mov edx, 7``, or sometimes ``lea edx, [rbx+7]``
+    when a register is known to be zero.
     """
     return [
         {"value": value, "memory": False, "mnemonics": ["mov", "push"], "near_api": list(apis), "window": 48},
@@ -78,7 +79,7 @@ def _rule(
     )
 
 
-BUILTIN_RULES: List[Rule] = [
+BUILTIN_RULES: Tuple[Rule, ...] = (
     # ----------------------------------------------------------------- API_CALL
     _rule("api_is_debugger_present", "IsDebuggerPresent", _AD, _API,
           ["IsDebuggerPresent"], 4, 0.9,
@@ -220,7 +221,7 @@ BUILTIN_RULES: List[Rule] = [
     _rule("str_hyperv", "Hyper-V artifact string", _AV, _STR,
           ["Hyper-V", "Microsoft Hv"], 2, 0.5,
           "Mentions Hyper-V or its CPUID vendor string."),
-]
+)
 
 
 def validate_rule(rule: Rule) -> Rule:
@@ -324,10 +325,7 @@ class RuleSet:
     @classmethod
     def builtin(cls) -> "RuleSet":
         """The built-in rules (validated once and cached)."""
-        global _BUILTIN_CACHE
-        if _BUILTIN_CACHE is None:
-            _BUILTIN_CACHE = cls(BUILTIN_RULES)
-        return _BUILTIN_CACHE
+        return _builtin_ruleset()
 
     @classmethod
     def from_dict(cls, data: Any) -> "RuleSet":
@@ -469,4 +467,6 @@ class RuleSet:
         return [parse_pattern(_CON, p) for p in rule.patterns]
 
 
-_BUILTIN_CACHE: Optional[RuleSet] = None
+@functools.lru_cache(maxsize=1)
+def _builtin_ruleset() -> RuleSet:
+    return RuleSet(BUILTIN_RULES)

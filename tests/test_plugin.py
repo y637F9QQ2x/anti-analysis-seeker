@@ -138,6 +138,51 @@ def test_invalid_custom_rules_fall_back_to_builtins(commands, x86_sample, tmp_pa
     assert logged("error", "Custom rules not loaded")
 
 
+def _custom_rule(rule_id, **changes):
+    rule = {
+        "id": rule_id,
+        "name": "custom " + rule_id,
+        "category": "ANTI_VM",
+        "description": "custom rule",
+        "detection_type": "STRING",
+        "patterns": ["VBoxService"],
+        "severity": 3,
+    }
+    rule.update(changes)
+    return rule
+
+
+def test_huge_integer_confidence_falls_back_to_builtins(tmp_path):
+    from anti_analysis.core.rules import RuleSet
+
+    path = tmp_path / "rules.json"
+    path.write_text(json.dumps({"version": 1, "rules": [_custom_rule("huge", confidence=10 ** 400)]}),
+                    encoding="utf-8")
+    ruleset, notes = plugin.load_ruleset(str(path))
+    assert ruleset is RuleSet.builtin()
+    assert len(notes) == 1 and notes[0].startswith("Custom rules not loaded from") and "confidence" in notes[0]
+
+
+def test_custom_rules_that_overflow_the_merged_set_fall_back_to_builtins(commands, x86_sample, tmp_path):
+    from anti_analysis.core.rules import MAX_RULES, RuleSet
+
+    count = 1000
+    assert count <= MAX_RULES < count + len(RuleSet.builtin())
+    path = tmp_path / "rules.json"
+    path.write_text(json.dumps([_custom_rule("custom_%d" % index) for index in range(count)]), encoding="utf-8")
+    assert len(RuleSet.from_json(path.read_bytes())) == count  # the file itself is valid
+    ruleset, notes = plugin.load_ruleset(str(path))
+    assert ruleset is RuleSet.builtin()
+    assert len(notes) == 1 and "Custom rules not loaded" in notes[0] and "at most %d" % MAX_RULES in notes[0]
+    binaryninja.Settings().set_string(plugin.KEY_CUSTOM_RULES, str(path))
+    bv, _functions = x86_sample
+    commands[plugin.CMD_SCAN].action(bv)
+    assert len(bv.reports) == 1
+    markdown = bv.reports[0][1]
+    assert "Custom rules not loaded from" in markdown and "**Total detections:** 19" in markdown
+    assert not logged("error", "scan failed")
+
+
 def test_function_command(commands, x86_sample):
     bv, functions = x86_sample
     commands[plugin.CMD_SCAN_FUNCTION].action(bv, functions.thread)

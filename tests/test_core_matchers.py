@@ -451,7 +451,8 @@ class TestConstants:
         assert hits(two_calls) == {("const_process_debug_port", 0x10), ("const_process_debug_port", 0x40)}
 
     def test_register_flow_rejects_unrelated_offsets(self):
-        # Real KernelBase code: mov rcx, gs:[0x60] followed by size arithmetic, not a BeingDebugged read.
+        # Synthetic case: a PEB load into rcx followed by unrelated `[reg*2+2]` arithmetic on other
+        # registers, which is not a BeingDebugged read.
         peb = imm(0, 0x60, "gs", True, "mov", None, "rcx")
         assert CONST.match([peb, imm(9, 2, None, True, "lea", "r14", "r8")]) == []
         assert CONST.match([peb, imm(9, 2, None, True, "mov", "rsi", "r8")]) == []
@@ -565,7 +566,7 @@ def string_hits(*values):
         ("wine_get_version", "str_wine"),
         ("wine_get_unix_file_name", "str_wine"),
         ("Software\\Wine", "str_wine"),
-        ("/home/user/.wine/drive_c", "str_wine"),
+        ("prefix/.wine/drive_c", "str_wine"),
         ("Xen Platform Device", "str_xen"),
         ("XenVMMXenVMM", "str_xen"),
         ("xenservice.exe", "str_xen"),
@@ -851,3 +852,83 @@ def test_string_runs_keep_every_regex_call_within_a_window():
     assert max(found.spans + run.spans) <= 512
     with pytest.raises(ValueError, match="window"):
         list(matchers._runs(found, run, data, 2, 4, window=8))  # a match of 8 bytes would never fit
+
+
+# --------------------------------------------------------------------------
+# caps are disclosed, and long scans can be cancelled
+# --------------------------------------------------------------------------
+def test_raw_match_limit_is_noted(monkeypatch):
+    from anti_analysis.core import matchers
+
+    monkeypatch.setattr(matchers, "RAW_MATCH_LIMIT", 3)
+    rule = BUILTIN.get("ins_rdtsc")
+    notes = []
+    data = h("0F 31") * 5
+    found = BytePatternMatcher([rule]).scan(data, 0x1000, accept=lambda address: address >= 0x1008, notes=notes)
+    # The real match at 0x1008 lies past the first three raw matches: it is not examined, and the note says so.
+    assert found == []
+    assert notes == ["ins_rdtsc: pattern 0F 31 matched more than 3 times in the region at 0x1000; "
+                     "later matches there were not examined"]
+    quiet = []
+    assert len(BytePatternMatcher([rule]).scan(h("0F 31") * 3, notes=quiet)) == 3
+    assert quiet == []
+    assert len(BytePatternMatcher([rule]).scan(data)) == 3  # without a notes list nothing is recorded
+
+
+def test_per_rule_limit_is_noted():
+    rule = BUILTIN.get("ins_rdtsc")
+    notes = []
+    found = BytePatternMatcher([rule], max_matches_per_rule=3).scan(h("0F 31") * 10, 0x2000, notes=notes)
+    assert [d.offset for d in found] == [0x2000, 0x2002, 0x2004]
+    assert notes == ["ins_rdtsc: only the first 3 matches in the region at 0x2000 were reported; "
+                     "later matches there were not"]
+    exact = []
+    assert len(BytePatternMatcher([rule], max_matches_per_rule=3).scan(h("0F 31") * 3, notes=exact)) == 3
+    assert exact == []
+    # A later match overlapping the last reported one would not have been reported either.
+    overlapping = custom_rule("custom_pair", "INSTRUCTION", ["41 41", "41"])
+    nothing_lost = []
+    assert len(BytePatternMatcher([overlapping], max_matches_per_rule=1).scan(h("41 41"), notes=nothing_lost)) == 1
+    assert nothing_lost == []
+
+
+def test_byte_scan_polls_cancellation_within_one_buffer():
+    from anti_analysis.core.errors import ScanCancelled
+
+    rule = BUILTIN.get("ins_rdtsc")
+    data = h("0F 31") * 3000
+    accepted = []
+    calls = []
+
+    def cancel_on_second_poll():
+        calls.append(1)
+        return len(calls) >= 2
+
+    def accept(address):
+        accepted.append(address)
+        return True
+
+    with pytest.raises(ScanCancelled):
+        BytePatternMatcher([rule]).scan(data, accept=accept, cancelled=cancel_on_second_poll)
+    assert len(calls) == 2 and len(accepted) == 1024  # polled before the pattern, then after 1024 raw matches
+    assert len(BytePatternMatcher([rule]).scan(data, cancelled=lambda: False)) == 3000
+    with pytest.raises(ScanCancelled):
+        BytePatternMatcher([rule]).scan(b"", cancelled=lambda: True)  # polled before every pattern
+
+
+def test_string_matching_polls_cancellation():
+    from anti_analysis.core.errors import ScanCancelled
+
+    refs = [StringRef(index, "VBox%d" % index) for index in range(3000)]
+    calls = []
+
+    def cancel_on_second_poll():
+        calls.append(1)
+        return len(calls) >= 2
+
+    with pytest.raises(ScanCancelled):
+        STRINGS.match_strings(refs, cancelled=cancel_on_second_poll)
+    assert len(calls) == 2  # after 1024 and 2048 strings
+    assert len(STRINGS.match_strings(refs, cancelled=lambda: False)) == 3000
+    assert len(STRINGS.match_strings(refs)) == 3000
+    assert STRINGS.match_strings(refs[:1024], cancelled=lambda: True) != []  # fewer strings than one poll interval

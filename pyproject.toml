@@ -1,12 +1,16 @@
+# Anti-Analysis Seeker is a Binary Ninja plugin, not an installable Python distribution.
+# This file only configures the development tools.
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--import-mode=importlib -q"
 
-# Used by `python -m pytest --cov` (requires pytest-cov); not needed for plain test runs.
+# CI: python -m coverage run -m pytest tests/ -v, then python -m coverage report (core line+branch >= 90%).
 [tool.coverage.run]
 source = ["anti_analysis/core"]
 branch = true
 
 [tool.coverage.report]
+include = ["anti_analysis/core/*"]
 fail_under = 90
 show_missing = true

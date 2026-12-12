@@ -5,6 +5,8 @@ anything else is imported, so neither the plugin nor the tests can pick up a
 real Binary Ninja installation.
 """
 
+from __future__ import annotations
+
 import os
 import sys
 
