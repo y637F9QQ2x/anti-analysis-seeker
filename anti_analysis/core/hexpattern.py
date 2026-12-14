@@ -29,9 +29,9 @@ from __future__ import annotations
 import functools
 import re
 from dataclasses import dataclass
-from typing import Iterator, List, Optional, Tuple, Union
+from typing import Callable, Iterator, List, Optional, Tuple, Union
 
-from .errors import PatternError
+from .errors import PatternError, ScanCancelled
 
 MAX_PATTERN_TEXT = 512
 MAX_PATTERN_BYTES = 128
@@ -45,6 +45,12 @@ DEFAULT_MATCH_LIMIT = 100_000
 # "(B8|B9) 68 58 4D 56") is tried at every position: one search over a large
 # buffer would block every other Python thread for a long time.
 SEARCH_WINDOW = 1 << 20
+# A start position can cost far more than one step: a jump retries the bytes after it once
+# per length it allows.  One search may do about SEARCH_WINDOW * SEARCH_COST_BUDGET steps of
+# that estimated cost (see ``_search_cost``), so a costly pattern searches fewer start
+# positions per call, but never fewer than MIN_SEARCH_WINDOW.
+SEARCH_COST_BUDGET = 32
+MIN_SEARCH_WINDOW = 4096
 
 _HEX_DIGITS = "0123456789abcdefABCDEF"
 _WHITESPACE = " \t\r\n"
@@ -243,6 +249,32 @@ def _parse(text: str) -> List[_Element]:
     return elements
 
 
+def _search_cost(elements: List[_Element]) -> int:
+    """Upper estimate of the regex steps one start position can take.
+
+    A byte costs one step and a group one step per alternative byte.  A jump
+    is atomic together with the bytes up to the next jump (see
+    ``_build_regex``), and it tries each length it allows against them.
+    """
+
+    def cost(element: _Element) -> int:
+        if isinstance(element, _Group):
+            return sum(len(alternative) for alternative in element.alternatives)
+        return 1
+
+    total = 0
+    for index, element in enumerate(elements):
+        if not isinstance(element, _Jump):
+            total += cost(element)
+            continue
+        end = index + 1
+        while end < len(elements) and not isinstance(elements[end], _Jump):
+            end += 1
+        following = sum(cost(item) for item in elements[index + 1 : end])
+        total += (element.high - element.low + 1) * (following + 1)
+    return max(1, total)
+
+
 def _build_regex(elements: List[_Element]) -> str:
     """Assemble the regex source; jumps and groups are made atomic (see module doc)."""
     parts: List[str] = []
@@ -283,7 +315,7 @@ def _build_regex(elements: List[_Element]) -> str:
 class HexPattern:
     """A compiled hex byte pattern.  Use :func:`compile_hex_pattern` to create one."""
 
-    __slots__ = ("text", "isolated", "fixed", "prefix", "min_length", "max_length", "_regex")
+    __slots__ = ("text", "isolated", "fixed", "prefix", "min_length", "max_length", "cost", "_regex")
 
     def __init__(self, elements: List[_Element], isolated: bool = False) -> None:
         self.text = " ".join(element.text() for element in elements)
@@ -310,6 +342,8 @@ class HexPattern:
             else:
                 self.min_length += element.min_length
                 self.max_length += element.max_length
+        # The isolated form evaluates the body three times (lookbehind, match, lookahead).
+        self.cost = _search_cost(elements) * (3 if isolated else 1)
         body = _build_regex(elements)
         if isolated:
             if self.fixed is None:
@@ -317,7 +351,19 @@ class HexPattern:
             body = "(?<!%s)%s(?!%s)" % (body, body, body)
         self._regex = re.compile(body.encode("ascii"), re.DOTALL)
 
-    def finditer(self, data: bytes, limit: int = DEFAULT_MATCH_LIMIT) -> Iterator[Tuple[int, int]]:
+    @property
+    def search_window(self) -> int:
+        """Start positions one regex search covers, smaller for a costly pattern."""
+        budget = SEARCH_WINDOW * SEARCH_COST_BUDGET // self.cost
+        return max(1, min(SEARCH_WINDOW, max(MIN_SEARCH_WINDOW, budget)))
+
+    def finditer(
+        self,
+        data: bytes,
+        limit: int = DEFAULT_MATCH_LIMIT,
+        start: int = 0,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> Iterator[Tuple[int, int]]:
         """Yield ``(start, end)`` for every start offset where the pattern matches.
 
         Matches may overlap.  At most ``limit`` matches are produced.  The scan
@@ -325,21 +371,33 @@ class HexPattern:
         cost a Python-level iteration (``re`` skips them, using its fast
         literal-prefix search when the pattern starts with literal bytes).
 
-        Each search covers at most ``SEARCH_WINDOW`` start positions and sees
+        Each search covers at most ``search_window`` start positions and sees
         the pattern's reach past them (its longest match, twice that for an
         isolated pattern, whose lookahead reads one more copy), so it finds
         exactly what one search over the whole buffer would, without holding
         the GIL for longer than one window takes.
+
+        Only matches starting at or after ``start`` are produced; the bytes
+        before it are still visible to an isolated pattern's lookbehind.
+        ``cancelled`` is polled whenever the search has moved one more window of
+        start positions past the last poll (not at ``start``: the caller polls
+        before it searches); :class:`ScanCancelled` is raised when it returns true.
         """
         if not isinstance(data, bytes):
             data = bytes(data)
         search = self._regex.search
         size = len(data)
         reach = self.max_length * (2 if self.isolated else 1)
+        step = self.search_window
         produced = 0
-        position = 0
+        position = max(0, start)
+        next_poll = position + step  # the caller polls before the search starts
         while produced < limit:
-            window = position + SEARCH_WINDOW
+            if cancelled is not None and position >= next_poll:
+                if cancelled():
+                    raise ScanCancelled("scan cancelled")
+                next_poll = position + step
+            window = position + step
             last = window >= size
             found = search(data, position) if last else search(data, position, window + reach)
             if found is None or (not last and found.start() >= window):

@@ -932,3 +932,149 @@ def test_string_matching_polls_cancellation():
     assert len(STRINGS.match_strings(refs, cancelled=lambda: False)) == 3000
     assert len(STRINGS.match_strings(refs)) == 3000
     assert STRINGS.match_strings(refs[:1024], cancelled=lambda: True) != []  # fewer strings than one poll interval
+
+
+# --------------------------------------------------------------------------
+# regression: cancellation inside a search, region context, large STRING rule sets
+# --------------------------------------------------------------------------
+def test_byte_scan_can_be_cancelled_while_a_pattern_finds_nothing():
+    from anti_analysis.core.errors import ScanCancelled
+    from anti_analysis.core.hexpattern import compile_hex_pattern
+
+    rule = BUILTIN.get("ins_vmware_magic")
+    window = compile_hex_pattern("(B8|B9|BA|BB|BE|BF) 68 58 4D 56").search_window
+    data = bytes(8 * window)
+    polls = []
+
+    def cancel_on_second_poll():
+        polls.append(1)
+        return len(polls) >= 2
+
+    with pytest.raises(ScanCancelled):
+        BytePatternMatcher([rule]).scan(data, cancelled=cancel_on_second_poll)
+    assert len(polls) == 2  # before the pattern, then after its first window without a match
+
+
+def test_isolated_patterns_see_the_bytes_around_the_region():
+    matcher = BytePatternMatcher([BUILTIN.get("ins_int3")])
+    code = h("55 8B EC E8 00 00 00 00 CC")
+    padding = b"\xcc" * 7
+    assert matcher.find_offsets(code + padding, 0x1000) == {}
+    assert matcher.find_offsets(code, 0x1000) == {"ins_int3": [0x1008]}  # alone, the edge looks isolated
+    assert matcher.scan(code, 0x1000, after=padding) == []
+    assert matcher.scan(h("CC 90"), 0x1009, before=h("90 CC")) == []
+    found = matcher.scan(h("CC 90"), 0x1009, before=h("CC 90"), after=b"\xcc")
+    assert [(d.offset, d.detail) for d in found] == [(0x1009, "bytes CC match CC")]
+    seen = []
+    matcher.scan(h("90 CC 90"), 0x2000, accept=lambda address: seen.append(address) is None, before=h("90"))
+    assert seen == [0x2001]
+
+
+def test_region_context_is_never_scanned_by_any_pattern():
+    rules = [BUILTIN.get("ins_int3"), BUILTIN.get("ins_rdtsc"), BUILTIN.get("ins_int2d")]
+    matcher = BytePatternMatcher(rules)
+    data = h("90 0F 31 90 CC 90")
+    plain = matcher.scan(data, 0x4000)
+    with_context = matcher.scan(data, 0x4000, before=h("0F 31 CD 2D 90"), after=h("0F 31 90 CD 2D"))
+    assert hits(with_context) == hits(plain) == {("ins_rdtsc", 0x4001), ("ins_int3", 0x4004)}
+    # A match must lie wholly inside the region, even when the context completes it.
+    assert matcher.scan(h("90 0F"), 0x4000, after=h("31 90")) == []
+    assert matcher.scan(h("31 90"), 0x4000, before=h("90 0F")) == []
+    ud2 = BytePatternMatcher([custom_rule("iso_ud2", "INSTRUCTION", [{"hex": "0F 0B", "isolated": True}])])
+    assert ud2.find_offsets(h("90 0F 0B 90"), 0x4000) == {"iso_ud2": [0x4001]}
+    assert ud2.scan(h("90 90 0F"), 0x4000, after=h("0B 90")) == []  # straddles the region's end
+    assert hits(ud2.scan(h("90 0F 0B"), 0x4000, after=h("0F 0B"))) == set()  # not isolated: followed by a copy
+
+
+def _many_string_rules(count, per_rule, seed=7):
+    import random
+
+    rng = random.Random(seed)
+    alphabet = "abcdefghijklmnopqrstuvwxyz0123456789_"
+    rules = []
+    for index in range(count):
+        patterns = ["".join(rng.choice(alphabet) for _ in range(12)) for _ in range(per_rule)]
+        if index % 7 == 0:
+            patterns[0] = {"text": patterns[0].upper(), "case_sensitive": True}
+        if index % 11 == 0:
+            patterns[-1] = {"text": patterns[-1], "word": True, "exclude": ["skipme"]}
+        rules.append(custom_rule("big_%d" % index, "STRING", patterns, confidence=0.5))
+    return rules
+
+
+def _brute_force_strings(rules, refs):
+    """What the per-spec loop of match_strings reports, without any prefilter."""
+    found = []
+    entries = [(rule, [parse_string_pattern(p) for p in rule.patterns]) for rule in rules]
+    for ref in refs:
+        value = ref.value[:4096]
+        folded = value.lower()
+        for rule, specs in entries:
+            for spec in specs:
+                index = find_artifact(spec, value, folded)
+                if index >= 0:
+                    found.append((ref.offset, rule.id))
+                    break
+    return found
+
+
+def test_large_string_rule_sets_match_exactly_like_the_per_spec_loop():
+    import random
+
+    rules = _many_string_rules(40, 16)
+    matcher = StringArtifactMatcher(rules)
+    rng = random.Random(3)
+    needles = [p if isinstance(p, str) else p["text"] for rule in rules for p in rule.patterns]
+    refs = []
+    for offset in range(600):
+        text = "".join(rng.choice("abcdefghij_ ") for _ in range(rng.randrange(0, 60)))
+        if offset % 3 == 0:
+            needle = rng.choice(needles)
+            needle = needle.upper() if offset % 2 else needle
+            cut = rng.randrange(len(text) + 1)
+            text = text[:cut] + needle + text[cut:] + (" skipme" if offset % 5 == 0 else "")
+        if offset % 13 == 0:
+            text = needles[offset % len(needles)] + needles[(offset * 7) % len(needles)]
+        refs.append(StringRef(offset, text))
+    expected = _brute_force_strings(rules, refs)
+    assert len(expected) > 100
+    assert [(d.offset, d.rule.id) for d in matcher.match_strings(refs)] == expected
+    for size in (5, 10):  # small rule sets (regex prefilter) agree as well
+        subset = rules[:size]
+        assert [(d.offset, d.rule.id) for d in StringArtifactMatcher(subset).match_strings(refs)] == (
+            _brute_force_strings(subset, refs)
+        )
+
+
+def test_large_string_rule_sets_stay_fast():
+    import random
+    import time
+
+    rules = _many_string_rules(1024, 64)
+    started = time.perf_counter()
+    matcher = StringArtifactMatcher(rules)
+    rng = random.Random(5)
+    refs = [StringRef(index, "".join(rng.choice("abcdefghijklmnopqrstuvwxyz ") for _ in range(40)))
+            for index in range(3000)]
+    matcher.match_strings(refs)
+    # Algorithmic bound only: one regex alternation of all 65,536 needles takes about 13 ms per string.
+    assert time.perf_counter() - started < 15.0
+
+
+def test_large_string_rule_sets_poll_cancellation_between_candidates():
+    from anti_analysis.core.errors import ScanCancelled
+
+    shared = "vboxguest"
+    rules = [custom_rule("dup_%d" % index, "STRING", [shared + "%04d" % index]) for index in range(2000)]
+    matcher = StringArtifactMatcher(rules)
+    polls = []
+
+    def cancel_on_first_poll():
+        polls.append(1)
+        return True
+
+    # Every needle shares the string's prefix: its 2000 candidates are polled after 1024 of them.
+    with pytest.raises(ScanCancelled):
+        matcher.match_strings([StringRef(0, shared + "1999")], cancelled=cancel_on_first_poll)
+    assert polls == [1]
+    assert [d.rule.id for d in matcher.match_strings([StringRef(0, shared + "1999")])] == ["dup_1999"]

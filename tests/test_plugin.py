@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -332,3 +333,30 @@ def test_scan_task_tolerates_progress_and_cancel_failures(x86_sample):
     task.start()
     assert task.error is None and task.result is not None
     assert len(task.result.detections) == 19
+
+
+def test_custom_rules_path_that_is_not_a_regular_file_falls_back_to_builtins(tmp_path):
+    from anti_analysis.core.rules import RuleSet
+
+    for path in (str(tmp_path), str(tmp_path / "rules") + chr(0) + ".json"):
+        ruleset, notes = plugin.load_ruleset(path)
+        assert ruleset is RuleSet.builtin(), path
+        assert len(notes) == 1 and notes[0].startswith("Custom rules not loaded from"), path
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes need os.mkfifo")
+def test_custom_rules_path_on_a_named_pipe_does_not_block(tmp_path):
+    import threading
+
+    from anti_analysis.core.rules import RuleSet
+
+    fifo = tmp_path / "rules.json"
+    os.mkfifo(str(fifo))  # no writer ever opens it
+    outcome = []
+    worker = threading.Thread(target=lambda: outcome.append(plugin.load_ruleset(str(fifo))), daemon=True)
+    worker.start()
+    worker.join(10)
+    assert not worker.is_alive(), "load_ruleset blocked on a named pipe"
+    ruleset, notes = outcome[0]
+    assert ruleset is RuleSet.builtin()
+    assert "not a regular file" in notes[0]

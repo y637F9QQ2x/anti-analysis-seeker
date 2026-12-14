@@ -29,6 +29,11 @@ MAX_STRING_CHARS = 4096
 MAX_EXTRACTED_STRINGS = 200_000
 MIN_SUBSTRING_LENGTH = 6
 CHAIN_SEARCH_BUDGET = 4096
+# Above this many distinct STRING needles, the one-regex prefilter (whose cost grows with the
+# needle count, as ``re`` tries every alternative at every position) gives way to an index of
+# needle prefixes, whose cost per string does not grow with the needle count.
+MAX_PREFILTER_NEEDLES = 256
+NEEDLE_PREFIX = 8
 
 MATCH_EXACT = "exact"
 MATCH_CASE_INSENSITIVE = "case-insensitive"
@@ -128,25 +133,52 @@ class BytePatternMatcher:
         accept: Optional[Callable[[int], bool]] = None,
         notes: Optional[List[str]] = None,
         cancelled: Optional[Callable[[], bool]] = None,
+        before: object = b"",
+        after: object = b"",
     ) -> List[Detection]:
         """Detections of every rule in ``data`` (the bytes at virtual address ``base``).
+
+        ``before`` and ``after`` are the bytes directly in front of and behind
+        ``data``.  They are not scanned: only matches lying wholly inside
+        ``data`` are reported, but an isolated pattern's lookbehind and
+        lookahead see them, so a byte next to the edge of ``data`` is judged by
+        its real neighbours.  Other patterns see ``data`` alone.
 
         Each pattern examines at most ``RAW_MATCH_LIMIT`` raw matches and each
         rule reports at most ``max_matches_per_rule`` matches.  When ``notes`` is
         given, a line is appended whenever one of these caps leaves later matches
         unexamined or unreported.  ``cancelled`` is polled before each pattern and
-        every ``CANCEL_POLL_INTERVAL`` raw matches; :class:`ScanCancelled` is
-        raised when it returns true.
+        every ``CANCEL_POLL_INTERVAL`` raw matches, and while a pattern
+        searches, once per search window; :class:`ScanCancelled` is raised
+        when it returns true.
         """
         buffer = _as_bytes(data)
         base = _check_base(base)
+        prefix = _as_bytes(before)
+        suffix = _as_bytes(after)
+        context = buffer
+        if (prefix or suffix) and any(spec.pattern.isolated for _rule, specs in self._entries for spec in specs):
+            context = prefix + buffer + suffix
+        else:
+            prefix = b""
         raw_limit = RAW_MATCH_LIMIT
         results: List[Detection] = []
         for rule, specs in self._entries:
             spans: List[Tuple[int, int, int, BytePatternSpec]] = []
             for order, spec in enumerate(specs):
                 _check_cancelled(cancelled)
-                for count, (start, end) in enumerate(spec.pattern.finditer(buffer, raw_limit + 1)):
+                isolated = spec.pattern.isolated
+                searched, low = (context, len(prefix)) if isolated else (buffer, 0)
+                high = low + len(buffer)
+                # Matches ending past ``high`` are skipped; at most max_length of them start before it.
+                found = spec.pattern.finditer(searched, raw_limit + 2 + spec.pattern.max_length, low, cancelled)
+                count = -1
+                for start, end in found:
+                    if start >= high:
+                        break
+                    if end > high:
+                        continue
+                    count += 1
                     if count == raw_limit:
                         if notes is not None:
                             notes.append(
@@ -156,9 +188,9 @@ class BytePatternMatcher:
                         break
                     if count and not count % CANCEL_POLL_INTERVAL:
                         _check_cancelled(cancelled)
-                    if accept is not None and not accept(base + start):
+                    if accept is not None and not accept(base + start - low):
                         continue
-                    spans.append((start, order, end, spec))
+                    spans.append((start - low, order, end - low, spec))
             if not spans:
                 continue
             spans.sort(key=lambda item: (item[0], item[1]))
@@ -645,6 +677,32 @@ def _string_detail(value: str, folded: str, index: int, spec: StringSpec) -> str
     return 'string "' + snippet + '" contains "' + printable(spec.text, 60) + '"'
 
 
+_NeedleIndex = Dict[int, Dict[str, List[int]]]
+
+
+def _needle_index(needles: Iterable[Tuple[int, str]]) -> _NeedleIndex:
+    """Prefix length -> needle prefix -> ids (ascending) of the specs with that needle."""
+    index: _NeedleIndex = {}
+    for entry, needle in needles:
+        prefix = needle[:NEEDLE_PREFIX]
+        index.setdefault(len(prefix), {}).setdefault(prefix, []).append(entry)
+    return index
+
+
+def _index_hits(index: _NeedleIndex, haystack: str, found: Set[int]) -> None:
+    """Add to ``found`` the ids of every needle whose prefix occurs in ``haystack``."""
+    for length, table in index.items():
+        seen: Set[str] = set()
+        for position in range(len(haystack) - length + 1):
+            prefix = haystack[position : position + length]
+            if prefix in seen:
+                continue
+            seen.add(prefix)
+            entries = table.get(prefix)
+            if entries:
+                found.update(entries)
+
+
 class StringArtifactMatcher:
     """Finds VM/sandbox artifact strings (``STRING`` rules), case-insensitively by default."""
 
@@ -660,8 +718,21 @@ class StringArtifactMatcher:
         # C-level pass; most strings in a binary contain none of the artifact texts.
         folded = sorted({s.needle for _r, specs in self._entries for s in specs if not s.case_sensitive})
         exact = sorted({s.text for _r, specs in self._entries for s in specs if s.case_sensitive})
-        self._prefilter_folded = re.compile("|".join(map(re.escape, folded))) if folded else None
-        self._prefilter_exact = re.compile("|".join(map(re.escape, exact))) if exact else None
+        self._prefilter_folded: Optional["re.Pattern[str]"] = None
+        self._prefilter_exact: Optional["re.Pattern[str]"] = None
+        # Every spec in rule order: (rule position, rule, spec); a spec's id is its index here.
+        self._flat: List[Tuple[int, Rule, StringSpec]] = [
+            (position, rule, spec) for position, (rule, specs) in enumerate(self._entries) for spec in specs
+        ]
+        self._index: Optional[Tuple[_NeedleIndex, _NeedleIndex]] = None
+        if len(folded) + len(exact) > MAX_PREFILTER_NEEDLES:
+            self._index = (
+                _needle_index((e, spec.needle) for e, (_p, _r, spec) in enumerate(self._flat) if not spec.case_sensitive),
+                _needle_index((e, spec.needle) for e, (_p, _r, spec) in enumerate(self._flat) if spec.case_sensitive),
+            )
+        else:
+            self._prefilter_folded = re.compile("|".join(map(re.escape, folded))) if folded else None
+            self._prefilter_exact = re.compile("|".join(map(re.escape, exact))) if exact else None
 
     def _may_match(self, value: str, folded: str) -> bool:
         if self._prefilter_folded is not None and self._prefilter_folded.search(folded):
@@ -688,6 +759,9 @@ class StringArtifactMatcher:
             if not value:
                 continue
             folded = value.lower()
+            if self._index is not None:
+                self._match_indexed(ref, value, folded, results, cancelled)
+                continue
             if not self._may_match(value, folded):
                 continue
             for rule, specs in self._entries:
@@ -700,6 +774,39 @@ class StringArtifactMatcher:
                     results.append(Detection(ref.offset, rule, detail, confidence, "string"))
                     break
         return results
+
+    def _match_indexed(
+        self,
+        ref: StringRef,
+        value: str,
+        folded: str,
+        results: List[Detection],
+        cancelled: Optional[Callable[[], bool]],
+    ) -> None:
+        """The per-spec search of :meth:`match_strings`, limited to specs whose needle prefix occurs.
+
+        A spec whose needle prefix is absent cannot match, so visiting the candidates in
+        rule and spec order yields exactly the detections of the full per-spec loop.
+        ``cancelled`` is polled every ``CANCEL_POLL_INTERVAL`` candidates.
+        """
+        assert self._index is not None
+        found: Set[int] = set()
+        _index_hits(self._index[0], folded, found)
+        _index_hits(self._index[1], value, found)
+        matched_rule = -1
+        for count, entry in enumerate(sorted(found)):
+            if count and not count % CANCEL_POLL_INTERVAL:
+                _check_cancelled(cancelled)
+            position, rule, spec = self._flat[entry]
+            if position == matched_rule:
+                continue
+            index = find_artifact(spec, value, folded)
+            if index < 0:
+                continue
+            matched_rule = position
+            confidence = rule.confidence if spec.confidence is None else spec.confidence
+            detail = _string_detail(value, folded, index, spec)
+            results.append(Detection(ref.offset, rule, detail, confidence, "string"))
 
     def scan_bytes(self, data: object, base: int = 0, min_length: int = 4) -> List[Detection]:
         """Extract ASCII/UTF-16LE strings from raw bytes and match them."""

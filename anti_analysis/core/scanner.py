@@ -149,7 +149,15 @@ def scan(
     if byte_matcher.rules:
         for region in snapshot.regions:
             raw.extend(
-                byte_matcher.scan(region.data, region.start, snapshot.instruction_filter, byte_notes, cancelled)
+                byte_matcher.scan(
+                    region.data,
+                    region.start,
+                    snapshot.instruction_filter,
+                    byte_notes,
+                    cancelled,
+                    region.before,
+                    region.after,
+                )
             )
             _check(cancelled)
 

@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequ
 import binaryninja as bn
 
 from .core.disasm import parse_instruction_tokens
+from .core.hexpattern import MAX_PATTERN_BYTES
 from .core.errors import ScanCancelled
 from .core.matchers import api_refs_from_strings
 from .core.models import ApiRef, BinarySnapshot, CodeRegion, Detection, DetectionType, Immediate, StringRef
@@ -27,6 +28,9 @@ TAG_ICON = "AA"
 
 CHUNK_BYTES = 64 * 1024 * 1024
 CHUNK_OVERLAP = 512
+# Bytes read in front of and behind each region so that an isolated byte pattern (at most
+# MAX_PATTERN_BYTES literal bytes) sees the real neighbours of a byte at the region's edge.
+REGION_CONTEXT = MAX_PATTERN_BYTES
 MAX_CODE_BYTES = 512 * 1024 * 1024
 MAX_STRINGS = 500_000
 MAX_STRING_CHARS = 4096
@@ -177,7 +181,7 @@ class InstructionIndex:
         self._instructions: Dict[Tuple[int, int], List[Tuple[int, Any]]] = {}
         self._reached: Dict[Tuple[int, int], int] = {}
         self._aligned: Dict[int, bool] = {}
-        self._function_blocks: Dict[Any, Tuple[List[int], List[Any]]] = {}
+        self._function_blocks: Dict[Any, Tuple[List[int], List[Any], List[int]]] = {}
 
     def blocks_at(self, address: int) -> List[Any]:
         return _safe_list(lambda: self._bv.get_basic_blocks_at(address))
@@ -274,15 +278,19 @@ class InstructionIndex:
                 return block
         return None
 
-    def _sorted_blocks(self, function: Any) -> Tuple[List[int], List[Any]]:
+    def _sorted_blocks(self, function: Any) -> Tuple[List[int], List[Any], List[int]]:
+        """Block starts, blocks (sorted by start) and the running maximum of their ends."""
         key = getattr(function, "start", None)
         cached = self._function_blocks.get(key)
         if cached is None:
             blocks = sorted(_safe_list(lambda: function.basic_blocks), key=lambda b: (b.start, b.end))
             blocks = blocks[:MAX_FUNCTION_BLOCKS]
-            cached = ([b.start for b in blocks], blocks)
+            ends: List[int] = []
+            for block in blocks:
+                ends.append(max(ends[-1], block.end) if ends else block.end)
+            cached = ([b.start for b in blocks], blocks, ends)
             self._function_blocks[key] = cached
-        return cached
+        return cached[0], cached[1], cached[2]
 
     def _window_blocks(self, address: int, low: int, high: int, function_start: Optional[int]) -> List[Any]:
         """Blocks of the function containing ``address`` that intersect ``[low, high)``.
@@ -296,8 +304,10 @@ class InstructionIndex:
         function = getattr(owner, "function", None)
         if function is None:
             return [owner]
-        starts, blocks = self._sorted_blocks(function)
-        first = max(0, bisect.bisect_right(starts, low) - 1)
+        starts, blocks, ends = self._sorted_blocks(function)
+        # Blocks may overlap (anti-disassembly code): a block starting well before ``low`` can
+        # still cover it.  Every block in front of ``first`` ends at or before ``low``.
+        first = bisect.bisect_right(ends, low)
         last = bisect.bisect_left(starts, high)
         return [block for block in blocks[first:last] if block.end > low] or [owner]
 
@@ -347,11 +357,14 @@ def collect_code_regions(
     max_bytes: int = MAX_CODE_BYTES,
     chunk: int = CHUNK_BYTES,
     overlap: int = CHUNK_OVERLAP,
+    context: int = REGION_CONTEXT,
 ) -> Tuple[List[CodeRegion], List[str]]:
     """Read the bytes to scan for byte patterns.
 
     Defaults to the executable segments; falls back to function ranges and
     finally to the whole view.  Large ranges are read in overlapping chunks.
+    Each region also carries up to ``context`` bytes from directly in front of
+    and behind it (outside the scanned ranges too), for isolated patterns.
     """
     notes: List[str] = []
     if ranges is None:
@@ -383,10 +396,27 @@ def collect_code_regions(
             except Exception:
                 data = b""
             if data:
-                regions.append(CodeRegion(position, bytes(data)))
+                before, after = _region_context(bv, position, position + len(data), context)
+                regions.append(CodeRegion(position, bytes(data), before, after))
             total += size
             position += size
     return regions, notes
+
+
+def _region_context(bv: Any, start: int, end: int, length: int) -> Tuple[bytes, bytes]:
+    """Up to ``length`` bytes directly in front of ``start`` and directly behind ``end``."""
+    size = max(0, min(length, start))
+    try:
+        before = bytes(bv.read(start - size, size)) if size else b""
+    except Exception:
+        before = b""
+    if len(before) != size:
+        before = b""  # a short read stopped before reaching ``start``: not adjacent to the region
+    try:
+        after = bytes(bv.read(end, length)) if length > 0 else b""
+    except Exception:
+        after = b""
+    return before, after[: max(0, length)]
 
 
 def collect_strings(bv: Any, max_strings: int = MAX_STRINGS, max_chars: int = MAX_STRING_CHARS) -> List[StringRef]:
@@ -418,11 +448,19 @@ def _symbol_name(symbol: Any) -> str:
     return ""
 
 
-def collect_api_refs(bv: Any, names: Set[str]) -> Tuple[List[ApiRef], List[CallSite]]:
+def collect_api_refs(
+    bv: Any,
+    names: Set[str],
+    scope: Optional[Sequence[Range]] = None,
+    notes: Optional[List[str]] = None,
+) -> Tuple[List[ApiRef], List[CallSite]]:
     """API references for symbols whose normalised name contains one of ``names``.
 
     Returns the references (imports, function symbols and the code locations
     referencing them) and the call sites as ``(address, function start, name)``.
+    With ``scope``, only code locations inside it are collected, so the
+    ``MAX_REFS_PER_SYMBOL`` cap counts those alone; a note is added to
+    ``notes`` whenever the cap leaves references of a symbol uncollected.
     """
     refs: List[ApiRef] = []
     calls: List[CallSite] = []
@@ -456,11 +494,21 @@ def collect_api_refs(bv: Any, names: Set[str]) -> Tuple[List[ApiRef], List[CallS
             if not isinstance(address, int):
                 continue
             add(address, name, kind)
-            for count, ref in enumerate(_safe_list(lambda: bv.get_code_refs(address))):
-                if count >= MAX_REFS_PER_SYMBOL:
-                    break
+            count = 0
+            for ref in _safe_list(lambda: bv.get_code_refs(address)):
                 ref_address = getattr(ref, "address", None)
-                if isinstance(ref_address, int) and add(ref_address, name, "call"):
+                valid = isinstance(ref_address, int)
+                if valid and scope is not None and not _in_ranges(ref_address, scope):
+                    continue  # outside the scanned code: does not count toward the cap
+                if count >= MAX_REFS_PER_SYMBOL:
+                    _note(
+                        notes,
+                        "%s has more than %d code references in the scanned code: only %d were examined"
+                        % (name, MAX_REFS_PER_SYMBOL, MAX_REFS_PER_SYMBOL),
+                    )
+                    break
+                count += 1
+                if valid and add(ref_address, name, "call"):
                     calls.append((ref_address, _function_start(ref), name))
     return refs, calls
 
@@ -571,6 +619,15 @@ def _code_ref_addresses(bv: Any, address: int, limit: int = 64) -> List[int]:
     return result
 
 
+def _has_code_ref_in(bv: Any, address: int, scope: Sequence[Range]) -> bool:
+    """Whether any code reference to ``address`` lies inside ``scope``."""
+    for ref in _safe_list(lambda: bv.get_code_refs(address)):
+        ref_address = getattr(ref, "address", None)
+        if isinstance(ref_address, int) and _in_ranges(ref_address, scope):
+            return True
+    return False
+
+
 def build_snapshot(
     bv: Any,
     ruleset: RuleSet,
@@ -599,7 +656,7 @@ def build_snapshot(
     _check(cancelled)
 
     _report(progress, "collecting API references")
-    api_refs, call_sites = collect_api_refs(bv, ruleset.api_names())
+    api_refs, call_sites = collect_api_refs(bv, ruleset.api_names(), scope, notes)
     if ruleset.by_type(DetectionType.API_CALL):
         api_refs.extend(api_refs_from_strings(strings))
     if scope is not None:
@@ -651,8 +708,7 @@ def _post_process(
         if detection.source == "string":
             if scope is not None:
                 # Look at every reference: the one from the scanned function may come after many others.
-                refs = _code_ref_addresses(bv, detection.offset, MAX_REFS_PER_SYMBOL)
-                if not any(_in_ranges(address, scope) for address in refs):
+                if not _has_code_ref_in(bv, detection.offset, scope):
                     continue
             elif not _code_ref_addresses(bv, detection.offset, 1):
                 detection = dataclasses.replace(

@@ -255,17 +255,29 @@ class Detection:
 
 @dataclass(frozen=True)
 class CodeRegion:
-    """A contiguous block of bytes (normally executable code) at ``start``."""
+    """A contiguous block of bytes (normally executable code) at ``start``.
+
+    ``before`` and ``after`` optionally hold the bytes directly in front of and
+    behind the region.  They are not part of it and are never scanned; they let
+    an isolated byte pattern judge a byte at the region's edge by its real
+    neighbours.
+    """
 
     start: int
     data: bytes
+    before: bytes = field(default=b"", compare=False, repr=False)
+    after: bytes = field(default=b"", compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _check_offset(self.start, "region start")
-        if isinstance(self.data, (bytearray, memoryview)):
-            object.__setattr__(self, "data", bytes(self.data))
-        elif not isinstance(self.data, bytes):
-            raise TypeError("region data must be bytes-like")
+        for name in ("data", "before", "after"):
+            value = getattr(self, name)
+            if isinstance(value, (bytearray, memoryview)):
+                object.__setattr__(self, name, bytes(value))
+            elif not isinstance(value, bytes):
+                raise TypeError("region %s must be bytes-like" % name)
+        if len(self.before) > self.start:
+            raise ValueError("region context starts below address 0")
 
     @property
     def end(self) -> int:

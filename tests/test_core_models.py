@@ -237,6 +237,20 @@ class TestInputModels:
         with pytest.raises(ValueError):
             CodeRegion(-1, b"")
 
+    def test_code_region_context(self):
+        region = CodeRegion(0x1000, b'ab', bytearray(b'C'), memoryview(b'NN'))
+        assert (region.before, region.after, region.end) == (b'C', b'NN', 0x1002)
+        assert CodeRegion(0x1000, b'ab').before == CodeRegion(0x1000, b'ab').after == b''
+        assert region == CodeRegion(0x1000, b'ab')  # the context is not part of the region
+        assert 'before' not in repr(region)
+        with pytest.raises(TypeError):
+            CodeRegion(0x1000, b'ab', 'cc')
+        with pytest.raises(TypeError):
+            CodeRegion(0x1000, b'ab', b'', None)
+        with pytest.raises(ValueError):
+            CodeRegion(1, b'ab', b'CC')  # would start below address 0
+        assert CodeRegion(2, b'ab', b'CC').before == b'CC'
+
     def test_string_ref(self):
         ref = StringRef(1, "VBox")
         assert ref.encoding == "ascii"

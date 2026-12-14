@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import stat
 import threading
 import traceback
 from dataclasses import dataclass
@@ -179,6 +180,25 @@ def load_config() -> ScanConfig:
     )
 
 
+def _read_rules_file(path: str) -> bytes:
+    """The first ``MAX_RULES_JSON_BYTES + 1`` bytes of the regular file ``path``.
+
+    Opened without blocking, so a named pipe or a device cannot stall the scan;
+    anything but a regular file raises ``OSError``.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(path, flags)
+    try:
+        handle = os.fdopen(descriptor, "rb")
+    except Exception:
+        os.close(descriptor)
+        raise
+    with handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise OSError("not a regular file")
+        return handle.read(MAX_RULES_JSON_BYTES + 1)
+
+
 def load_ruleset(path: str) -> Tuple[RuleSet, List[str]]:
     """Built-in rules, merged with the custom rules file if one is configured."""
     builtin = RuleSet.builtin()
@@ -186,12 +206,11 @@ def load_ruleset(path: str) -> Tuple[RuleSet, List[str]]:
     if not path:
         return builtin, []
     try:
-        with open(path, "rb") as handle:
-            data = handle.read(MAX_RULES_JSON_BYTES + 1)
+        data = _read_rules_file(path)
         custom = RuleSet.from_json(data)
         # The merge can exceed the rule-set limit too (built-in plus custom rules).
         merged = builtin.merged(custom)
-    except (OSError, ParseError) as exc:
+    except (OSError, ParseError, ValueError) as exc:  # ValueError: e.g. a path containing a NUL
         message = "Custom rules not loaded from " + path + ": " + str(exc)
         _log("error", message)
         return builtin, [message]

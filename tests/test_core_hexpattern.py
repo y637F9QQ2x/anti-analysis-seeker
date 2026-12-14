@@ -277,3 +277,62 @@ def test_every_search_examines_one_window_and_the_reach_past_it(monkeypatch):
     data = b"\x90" * 9000 + b"\xcc" + b"\x90" * 9000 + b"\xcc\xcc"
     assert list(isolated.finditer(data)) == [(9000, 9001)]  # the doubled CC at the end is not isolated
     assert max(counting.spans) <= 4096 + 2 * isolated.max_length
+
+
+# A valid pattern whose every start position costs thousands of regex steps: the jump retries
+# the 127 bytes after it once per length it allows.
+COSTLY = "01 [0-64] " + "?? " * 126 + "00"
+
+
+def test_a_costly_pattern_searches_fewer_start_positions_per_call():
+    from anti_analysis.core import hexpattern
+
+    costly = compile_hex_pattern(COSTLY)
+    assert costly.cost >= 65 * 127
+    assert costly.search_window == hexpattern.MIN_SEARCH_WINDOW
+    for text in ("0F 31", "(B8|B9|BA|BB|BE|BF) 68 58 4D 56", "64 A1 30 00 00 00"):
+        assert compile_hex_pattern(text).search_window == hexpattern.SEARCH_WINDOW, text
+    assert compile_hex_pattern("CC", isolated=True).search_window == hexpattern.SEARCH_WINDOW
+    from anti_analysis.core.matchers import BytePatternMatcher
+    from anti_analysis.core.rules import RuleSet
+
+    builtin = BytePatternMatcher(RuleSet.builtin().rules)
+    windows = [spec.pattern.search_window for _rule, specs in builtin._entries for spec in specs]
+    assert min(windows) >= hexpattern.SEARCH_WINDOW // 8  # built-in jumps are short: windows stay large
+    data = b"\x01" * (48 * 1024) + b"\x00" * 200
+    expected = whole_buffer_matches(costly, data)
+    real = costly._regex
+    counting = _CountingRegex(real)
+    costly._regex = counting
+    try:
+        assert list(costly.finditer(data)) == expected
+    finally:
+        costly._regex = real
+    assert expected and max(counting.spans) <= costly.search_window + costly.max_length
+
+
+def test_finditer_polls_cancellation_once_per_window():
+    from anti_analysis.core.errors import ScanCancelled
+
+    pattern = compile_hex_pattern("(B8|B9|BA|BB|BE|BF) 68 58 4D 56")
+    data = bytes(4 * pattern.search_window + 10)
+    polls = []
+
+    def never():
+        polls.append(1)
+        return False
+
+    assert list(pattern.finditer(data, cancelled=never)) == []
+    assert len(polls) == 4  # one per window after the first (the caller polls before searching)
+    with pytest.raises(ScanCancelled):
+        list(pattern.finditer(data, cancelled=lambda: True))
+    assert list(pattern.finditer(data[: pattern.search_window], cancelled=lambda: True)) == []
+
+
+def test_finditer_from_a_start_offset_keeps_the_lookbehind():
+    isolated = compile_hex_pattern("CC", isolated=True)
+    data = b"\x90\xcc\xcc\x90\xcc\x90"
+    assert list(isolated.finditer(data)) == [(4, 5)]
+    assert list(isolated.finditer(data, start=2)) == [(4, 5)]  # the CC at 2 follows a CC before ``start``
+    assert list(isolated.finditer(data, start=5)) == []
+    assert list(compile_hex_pattern("CC").finditer(data, start=2)) == [(2, 3), (4, 5)]

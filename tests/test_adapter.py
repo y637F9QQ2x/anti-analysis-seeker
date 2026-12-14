@@ -971,3 +971,105 @@ def test_undo_group_fallbacks_and_revert(x86_sample, monkeypatch):
 
     with bn_adapter._undo_group(NoUndo()):
         pass
+
+
+# --------------------------------------------------------------------------
+# regression: region edges, scoped reference caps, overlapping blocks
+# --------------------------------------------------------------------------
+def _int3_edge_view(asm):
+    """A function ending in int3 at 0x401008, followed by CC padding outside the function."""
+    I = asm.I
+    bv = binaryninja.BinaryView(b"\x00" * 0x2000, start=0x400000)
+    bv.add_segment(0x401000, 0x1000, RX)
+    bv.write(0x401000, b"\xcc" * 0x40)
+    function = bv.add_function(0x401000, [[
+        I("55", "push", asm.R("ebp")),
+        I("8B EC", "mov", asm.R("ebp"), asm.R("esp")),
+        I("E8 00 00 00 00", "call", asm.A(0x401008)),
+        I("CC", "int3"),
+    ]])
+    return bv, function
+
+
+def test_isolated_pattern_at_a_function_edge_sees_the_bytes_outside_it(asm):
+    bv, function = _int3_edge_view(asm)
+    regions, _notes = bn_adapter.collect_code_regions(bv, bn_adapter.function_ranges(function))
+    assert [(r.start, r.end) for r in regions] == [(0x401000, 0x401009)]
+    assert regions[0].after.startswith(b"\xcc")
+    int3 = RuleSet([RuleSet.builtin().get("ins_int3")])
+    # The int3 at 0x401008 is the first byte of a CC run: neither scan may call it isolated.
+    assert by_rule(bn_adapter.scan_view(bv, int3).detections, "ins_int3") == []
+    assert by_rule(bn_adapter.scan_view(bv, int3, function=function).detections, "ins_int3") == []
+    # A truly single CC right at the function's end is still reported.
+    bv.write(0x401009, b"\x90" * 0x37)
+    assert [d.offset for d in by_rule(bn_adapter.scan_view(bv, int3, function=function).detections, "ins_int3")] == [0x401008]
+
+
+def test_isolated_pattern_at_a_chunk_start_sees_the_previous_chunk():
+    data = b"\x90" * 0x2FF + b"\xcc\xcc" + b"\x90" * 0x2FF + b"\xcc" + b"\x90" * 0x100
+    bv = binaryninja.BinaryView(data, start=0x1000)
+    bv.add_segment(0x1000, len(data), RX)
+    regions, _notes = bn_adapter.collect_code_regions(bv, chunk=0x300, overlap=0x10)
+    assert regions[1].start == 0x1300 and regions[1].data[:1] == b"\xcc" and regions[1].before[-1:] == b"\xcc"
+    int3 = RuleSet([RuleSet.builtin().get("ins_int3")])
+    chunked = scan(BinarySnapshot(regions=regions), int3)
+    whole = scan(BinarySnapshot(regions=[CodeRegion(0x1000, data)]), int3)
+    assert hits(whole.detections) == {("ins_int3", 0x1000 + 0x2FF + 2 + 0x2FF)}
+    assert hits(chunked.detections) == hits(whole.detections)
+
+
+def test_region_context_is_only_taken_when_it_adjoins_the_region():
+    bv = binaryninja.BinaryView(b"\xcc" * 0x40, start=0x1000)
+    assert bn_adapter._region_context(bv, 0x1000, 0x1040, 16) == (b"", b"")  # nothing mapped around it
+    assert bn_adapter._region_context(bv, 0x1008, 0x1010, 16) == (b"", b"\xcc" * 16)  # short read in front
+
+    class Broken:
+        def read(self, addr, length):
+            raise RuntimeError("unreadable")
+
+    assert bn_adapter._region_context(Broken(), 0x1000, 0x1010, 16) == (b"", b"")
+
+
+def test_function_scan_finds_its_own_call_past_the_reference_cap(x86_sample):
+    bv, functions = x86_sample
+    for index in range(bn_adapter.MAX_REFS_PER_SYMBOL + 904):
+        bv.add_code_ref(0x300000 + 8 * index, 0x402010)  # GetTickCount, called from elsewhere
+    bv.add_code_ref(0x401035, 0x402010)  # ... and from check_vm, after all the others
+    result = bn_adapter.scan_view(bv, function=functions.vm)
+    assert 0x401035 in [d.offset for d in by_rule(result.detections, "api_get_tick_count")]
+    notes = []
+    refs, _calls = bn_adapter.collect_api_refs(bv, {"gettickcount"}, None, notes)
+    assert sum(1 for ref in refs if ref.kind == "call") == bn_adapter.MAX_REFS_PER_SYMBOL
+    assert any("GetTickCount" in note and "%d code references" % bn_adapter.MAX_REFS_PER_SYMBOL in note
+               for note in notes)
+
+
+def test_function_scan_keeps_a_string_referenced_after_many_other_references(x86_sample):
+    bv, functions = x86_sample
+    full = bn_adapter.scan_view(bv)
+    string = next(d for d in full.detections if d.source == "string")
+    bv._code_refs[string.offset] = []
+    for index in range(bn_adapter.MAX_REFS_PER_SYMBOL + 10):
+        bv.add_code_ref(0x300000 + 8 * index, string.offset)
+    assert string.offset not in [d.offset for d in bn_adapter.scan_view(bv, function=functions.vm).detections]
+    bv.add_code_ref(0x401040, string.offset)  # the one reference from check_vm comes last
+    assert string.offset in [d.offset for d in bn_adapter.scan_view(bv, function=functions.vm).detections]
+
+
+def test_window_includes_an_earlier_block_that_overlaps_it(asm):
+    I = asm.I
+    bv = binaryninja.BinaryView(b"\x00" * 0x1000, start=0x400000)
+    bv.add_segment(0x400000, 0x1000, RX)
+    nop = I("90", "nop")
+    function = bv.add_function(0x400000, [
+        [nop] * 0x70 + [I("6A 07", "push", asm.N(7))] + [nop] * 0x2E + [I("C3", "retn")],
+        # Anti-disassembly: a second block decodes the same bytes from inside them, one byte
+        # before the push and then from the middle of it.
+        (0x40006F, [I("90 6A", "?"), I("07", "pop", asm.R("es"))] + [nop] * 0xE),
+    ])
+    first, second = sorted(function.basic_blocks, key=lambda block: block.start)
+    assert (first.start, first.end, second.start, second.end) == (0x400000, 0x4000A1, 0x40006F, 0x400080)
+    bv.write(0x400070, bytes.fromhex("6A 07"))
+    index = bn_adapter.InstructionIndex(bv)
+    before = dict(index.instructions_before(0x4000A0, 48, function.start))
+    assert 0x400070 in before and before[0x400070][0].text == "push"
