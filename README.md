@@ -344,7 +344,10 @@ What has been verified:
 - **Settings upgrade:** with the Binary Ninja 6.0 core and a separate, temporary user
   folder, registering the settings moved values saved under the old keys to the new keys,
   and the plugin's own copy worked when the aliases were left out.
-- **Not yet verified:** the plugin has not been run in the Binary Ninja UI.
+- **Interactive UI:** the fake-API tests cover the four commands and the settings,
+  including the save dialog and cancelling a scan, and the headless Binary Ninja 6.0 load
+  reaches their registration. A manual check of these flows in the Binary Ninja UI has not
+  been done yet.
 
 ## License
 
