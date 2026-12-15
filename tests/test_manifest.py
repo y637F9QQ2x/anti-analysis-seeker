@@ -192,7 +192,7 @@ def test_ci_and_release_workflows():
     workflows = os.path.join(REPO, ".github", "workflows")
     with open(os.path.join(workflows, "ci.yml"), encoding="utf-8") as handle:
         ci = handle.read()
-    assert "os: [ubuntu-latest, windows-latest, macos-latest]" in ci
+    assert "os: [ubuntu-latest, windows-latest]" in ci
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "fail-fast: false" in ci
     assert 'python -m pip install pytest "coverage[toml]"' in ci
