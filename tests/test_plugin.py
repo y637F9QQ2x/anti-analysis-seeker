@@ -360,3 +360,66 @@ def test_custom_rules_path_on_a_named_pipe_does_not_block(tmp_path):
     ruleset, notes = outcome[0]
     assert ruleset is RuleSet.builtin()
     assert "not a regular file" in notes[0]
+
+
+def test_max_per_rule_setting(commands):
+    config = plugin.load_config()
+    assert config.options.max_per_rule == 200  # the default keeps the output of earlier versions
+    settings = binaryninja.Settings()
+    assert settings.contains(plugin.KEY_MAX_PER_RULE)
+    assert settings.get_integer(plugin.KEY_MAX_PER_RULE) == 200
+    rx = binaryninja.SegmentFlag.SegmentReadable | binaryninja.SegmentFlag.SegmentExecutable
+    bv = binaryninja.BinaryView(bytes.fromhex("0F 31 90") * 5, start=0x1000)
+    bv.add_segment(0x1000, 15, rx)
+    full = plugin.run_scan(bv, show_report=False, add_tags=False)
+    assert [(d.rule.id, d.offset) for d in full.detections] == [("ins_rdtsc", 0x1000 + 3 * i) for i in range(5)]
+    settings.set_integer(plugin.KEY_MAX_PER_RULE, 2)
+    assert plugin.load_config().options.max_per_rule == 2
+    capped = plugin.run_scan(bv, show_report=False, add_tags=False)
+    assert [(d.rule.id, d.offset) for d in capped.detections] == [("ins_rdtsc", 0x1000), ("ins_rdtsc", 0x1003)]
+    assert capped.truncated == {"ins_rdtsc": 3}
+    commands[plugin.CMD_SCAN].action(bv)
+    markdown = bv.reports[-1][1]
+    # Markdown escapes the underscores of the notes.
+    assert "3 detection(s) omitted by the configured limits (ins\\_rdtsc: 3)" in markdown
+    assert ("limits: 2 per rule (anti\\_analysis.maxPerRule), 5000 in total (anti\\_analysis.maxDetections)"
+            in markdown)
+    assert logged("warn", "omitted by the configured limits")
+
+
+def test_max_per_rule_setting_is_clamped(commands):
+    settings = binaryninja.Settings()
+    settings.set_integer(plugin.KEY_MAX_PER_RULE, 0)
+    assert plugin.load_config().options.max_per_rule == 1
+    settings.set_integer(plugin.KEY_MAX_PER_RULE, 10 ** 9)
+    assert plugin.load_config().options.max_per_rule == 100000
+
+
+def test_max_per_rule_without_registered_settings():
+    binaryninja.Settings.reset()
+    assert plugin.load_config().options.max_per_rule == 200
+
+
+def test_scan_notes_are_logged_as_warnings(commands, x86_sample, monkeypatch):
+    bv, _functions = x86_sample
+    monkeypatch.setattr(bv, "read", lambda addr, length: b"")
+    commands[plugin.CMD_SCAN].action(bv)
+    assert "Reading code failed for" in bv.reports[-1][1]
+    assert logged("warn", "Anti-Analysis Seeker: Reading code failed for")
+
+
+def test_clean_scan_logs_no_warnings(commands, x86_sample):
+    bv, _functions = x86_sample
+    commands[plugin.CMD_SCAN].action(bv)
+    assert not [text for level, text in binaryninja.LOG if level == "warn"]
+
+
+def test_summary_notes_name_the_limits_only_with_options():
+    from anti_analysis.core.scanner import ScanOptions, ScanResult
+
+    result = ScanResult(truncated={"ins_int3": 3})
+    assert plugin._summary_notes(result) == ["3 detection(s) omitted by the configured limits (ins_int3: 3)"]
+    assert plugin._summary_notes(result, ScanOptions(max_per_rule=7, max_detections=9)) == [
+        "3 detection(s) omitted by the configured limits (ins_int3: 3); "
+        "limits: 7 per rule (anti_analysis.maxPerRule), 9 in total (anti_analysis.maxDetections)"
+    ]

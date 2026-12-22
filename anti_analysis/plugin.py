@@ -17,7 +17,7 @@ from . import bn_adapter
 from .core.errors import ParseError, ScanCancelled
 from .core.reporter import to_json, to_markdown
 from .core.rules import MAX_RULES_JSON_BYTES, RuleSet
-from .core.scanner import DEFAULT_MAX_DETECTIONS, ScanOptions, ScanResult
+from .core.scanner import DEFAULT_MAX_DETECTIONS, DEFAULT_MAX_PER_RULE, ScanOptions, ScanResult
 
 LOGGER_NAME = "AntiAnalysisSeeker"
 MENU = "Anti-Analysis Seeker"
@@ -28,6 +28,7 @@ KEY_MIN_SEVERITY = SETTINGS_GROUP + ".minSeverity"
 KEY_MIN_CONFIDENCE = SETTINGS_GROUP + ".minConfidence"
 KEY_REQUIRE_ALIGNMENT = SETTINGS_GROUP + ".requireInstructionAlignment"
 KEY_MAX_DETECTIONS = SETTINGS_GROUP + ".maxDetections"
+KEY_MAX_PER_RULE = SETTINGS_GROUP + ".maxPerRule"
 KEY_CUSTOM_RULES = SETTINGS_GROUP + ".customRulesPath"
 
 # Releases up to 1.0.1 registered the same settings in the group "antiAnalysisSeeker".  Each
@@ -90,6 +91,17 @@ SETTINGS = (
         "description": "Upper bound on the number of reported detections.",
         "ignore": _IGNORE,
         "aliases": [legacy_key(KEY_MAX_DETECTIONS)],
+    }),
+    # Added after 1.0.5: no key of an older release to carry over, hence no "aliases".
+    (KEY_MAX_PER_RULE, {
+        "title": "Maximum detections per rule",
+        "type": "number",
+        "default": DEFAULT_MAX_PER_RULE,
+        "minValue": 1,
+        "maxValue": 100000,
+        "description": "Upper bound on the number of reported detections of one rule (the lowest addresses "
+                       "are kept).",
+        "ignore": _IGNORE,
     }),
     (KEY_CUSTOM_RULES, {
         "title": "Custom rules file",
@@ -166,11 +178,15 @@ def load_config() -> ScanConfig:
     max_detections = _clamp_int(
         _read_setting("get_integer", KEY_MAX_DETECTIONS, DEFAULT_MAX_DETECTIONS), 1, 100000, DEFAULT_MAX_DETECTIONS
     )
+    max_per_rule = _clamp_int(
+        _read_setting("get_integer", KEY_MAX_PER_RULE, DEFAULT_MAX_PER_RULE), 1, 100000, DEFAULT_MAX_PER_RULE
+    )
     custom = _read_setting("get_string", KEY_CUSTOM_RULES, "")
     options = ScanOptions(
         min_severity=min_severity,
         min_confidence=min_confidence / 100.0,
         max_detections=max_detections,
+        max_per_rule=max_per_rule,
     )
     return ScanConfig(
         options=options,
@@ -235,7 +251,7 @@ def report_title(bv: Any, function: Any = None) -> str:
     return title
 
 
-def _summary_notes(result: ScanResult) -> List[str]:
+def _summary_notes(result: ScanResult, options: Optional[ScanOptions] = None) -> List[str]:
     notes = []
     stats = result.stats
     if stats:
@@ -253,7 +269,12 @@ def _summary_notes(result: ScanResult) -> List[str]:
         )
     if result.truncated:
         parts = ", ".join("%s: %d" % (rule_id, count) for rule_id, count in sorted(result.truncated.items()))
-        notes.append("%d detection(s) omitted by the configured limits (%s)" % (result.dropped, parts))
+        note = "%d detection(s) omitted by the configured limits (%s)" % (result.dropped, parts)
+        if options is not None:
+            note += "; limits: %d per rule (%s), %d in total (%s)" % (
+                options.max_per_rule, KEY_MAX_PER_RULE, options.max_detections, KEY_MAX_DETECTIONS
+            )
+        notes.append(note)
     return notes
 
 
@@ -279,7 +300,14 @@ def run_scan(
         cancelled=cancelled,
     )
     notes.extend(result.notes)
-    notes.extend(_summary_notes(result))
+    summary = _summary_notes(result, config.options)
+    notes.extend(summary)
+    # Every note of the scan names a cap, a failed read or a fallback that left data unscanned or
+    # unreported; it goes to the log at warn level as well as into the report.
+    for note in result.notes:
+        _log("warn", "%s: %s" % (MENU, note))
+    if result.truncated:
+        _log("warn", "%s: %s" % (MENU, summary[-1]))
     tag = config.add_tags if add_tags is None else add_tags
     if tag and result.detections:
         added = bn_adapter.apply_tags(bv, result.detections)
@@ -434,6 +462,8 @@ def migrate_legacy_settings(settings: Any = None) -> List[str]:
     stored = _user_settings(settings)
     written = []
     for key, properties in SETTINGS:
+        if "aliases" not in properties:
+            continue  # added after 1.0.1: there is no old key to carry over
         if _stored(stored, key)[0]:
             continue  # the user already chose a value under the current key
         found, value = _stored(stored, legacy_key(key))

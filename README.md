@@ -32,6 +32,7 @@ Find these under **Settings > Anti-Analysis Seeker**:
 | `anti_analysis.minConfidence` | Minimum confidence (percent) | `0` | Drop detections below this confidence (percent) |
 | `anti_analysis.requireInstructionAlignment` | Require instruction alignment | `true` | Only report byte patterns that start at an instruction of an analyzed function |
 | `anti_analysis.maxDetections` | Maximum detections | `5000` | Upper bound on reported detections (most severe kept) |
+| `anti_analysis.maxPerRule` | Maximum detections per rule | `200` | Upper bound on reported detections of one rule (lowest addresses kept) |
 | `anti_analysis.customRulesPath` | Custom rules file | empty | Optional JSON rules file merged with the built-in rules |
 
 Versions up to 1.0.1 stored these settings under `antiAnalysisSeeker.<name>` (for example
@@ -41,7 +42,7 @@ upgrading keeps your settings. If a value is still left under an old key, the pl
 it to the new key itself, unless the new key already has a value of yours. A value of the
 wrong type is ignored, and a number outside the allowed range is clamped. After the move
 the values exist only under the new keys, so an older version of the plugin would start
-from its defaults again.
+from its defaults again. `anti_analysis.maxPerRule` was added later and has no old key.
 
 ## Built-in rules (33)
 
@@ -82,7 +83,7 @@ same API are found. String literals are left out when the API is also imported.
 | `ins_ud2` | `0F 0B` | 1 |
 | `ins_vmware_backdoor` | `mov dx, 5658h` / `mov edx, 5658h` followed within 16 bytes by `in al/eax, dx` | 5 |
 | `ins_vmware_magic` | `mov r32, 564D5868h` ('VMXh') | 4 |
-| `ins_peb_access` | `FS:[30h]` / `GS:[60h]` PEB loads, directly or through the TEB (`FS:[18h]`, `GS:[30h]`) | 2 |
+| `ins_peb_access` | `FS:[30h]` / `GS:[60h]` PEB loads, directly or through the TEB (`FS:[18h]`, `GS:[30h]`, then `[reg+30h]` / `[reg+60h]` through the register just loaded) | 2 |
 
 ### Constants (`CONSTANT`)
 
@@ -155,11 +156,21 @@ Known limitations:
 - **Results depend on Binary Ninja's analysis.** With instruction alignment enabled, bytes
   outside analyzed functions are not reported. A binary without any analyzed functions is
   scanned without the alignment check, and the report says so.
+- **Reported detections are capped.** Each rule reports at most `anti_analysis.maxPerRule`
+  detections (default 200, lowest addresses kept) and the report at most
+  `anti_analysis.maxDetections` (default 5000, most severe kept). The report notes how many
+  detections each limit omitted.
+- **Strings are capped.** At most 500,000 strings of Binary Ninja's string list are scanned,
+  and only the first 4,096 characters of each. The report notes how many strings either cap
+  dropped or shortened.
 - **The work per scan is capped.** Code is read in chunks of 64 MiB. In each chunk, a byte
   pattern examines at most 100,000 raw matches and a rule reports at most 10,000 matches;
   the FS/GS read search examines at most 100,000 candidates per chunk and follows at most
   20,000 aligned reads in total. When a cap is hit, the report notes it, because checks
-  after that point may be missed.
+  after that point may be missed. A chunk that Binary Ninja cannot read is not scanned
+  either, and the report notes it.
+- **Every note is also logged.** Each cap, failed read or fallback named in the report is
+  written to the Binary Ninja log at warning level as well.
 
 ## Custom rules
 

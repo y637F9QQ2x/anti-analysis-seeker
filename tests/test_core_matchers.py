@@ -1226,3 +1226,78 @@ def test_constant_matcher_notes_exhausted_chain_budget():
     quiet = []
     assert ConstantMatcher([small_rule]).match(small, (), notes=quiet) == []
     assert quiet == []
+
+
+# --------------------------------------------------------------------------
+# TEB-route PEB loads through any base register (step 1 destination = step 2 base)
+# --------------------------------------------------------------------------
+TEB_ROUTE_POSITIVES = [
+    # x86: mov ecx, fs:[18h]; mov ecx, [ecx+30h]
+    "64 8B 0D 18 00 00 00 8B 49 30",
+    # x86: mov esi, fs:[18h]; nop; mov eax, [esi+30h]
+    "64 8B 35 18 00 00 00 90 8B 46 30",
+    # x86: mov eax, fs:[18h] (8B /r form); mov edx, [eax+30h]
+    "64 8B 05 18 00 00 00 8B 50 30",
+    # x86: mov ebp, fs:[18h]; mov edi, [ebp+30h]
+    "64 8B 2D 18 00 00 00 8B 7D 30",
+    # x64: mov rcx, gs:[30h]; mov rcx, [rcx+60h]
+    "65 48 8B 0C 25 30 00 00 00 48 8B 49 60",
+    # x64: mov rdx, gs:[30h]; xor eax, eax; mov r8, [rdx+60h]
+    "65 48 8B 14 25 30 00 00 00 31 C0 4C 8B 42 60",
+    # x64: mov rbx, gs:[30h]; mov rax, [rbx+60h]
+    "65 48 8B 1C 25 30 00 00 00 48 8B 43 60",
+    # x64: mov r8, gs:[30h]; mov rax, [r8+60h]
+    "65 4C 8B 04 25 30 00 00 00 49 8B 40 60",
+    # x64: mov r13, gs:[30h]; mov r9, [r13+60h]
+    "65 4C 8B 2C 25 30 00 00 00 4D 8B 4D 60",
+]
+
+TEB_ROUTE_NEAR_MISSES = [
+    # base register differs from the register loaded from the TEB
+    "64 8B 0D 18 00 00 00 8B 4A 30",
+    "65 48 8B 0C 25 30 00 00 00 48 8B 4A 60",
+    "65 4C 8B 04 25 30 00 00 00 49 8B 41 60",
+    # r8 loaded, but the second step reads [rax+60h] (no REX.B)
+    "65 4C 8B 04 25 30 00 00 00 48 8B 40 60",
+    # wrong displacement in either step
+    "64 8B 0D 18 00 00 00 8B 49 34",
+    "64 8B 0D 1C 00 00 00 8B 49 30",
+    "65 48 8B 0C 25 30 00 00 00 48 8B 49 68",
+    "65 48 8B 0C 25 38 00 00 00 48 8B 49 60",
+    # second step too far away (more than 8 bytes in between)
+    "64 8B 0D 18 00 00 00" + " 90" * 9 + " 8B 49 30",
+    # no segment prefix
+    "8B 0D 18 00 00 00 8B 49 30",
+    # ESP/R12 bases need a SIB byte: not a mod=01 [reg+disp8] form
+    "64 8B 25 18 00 00 00 8B 44 30",
+]
+
+
+@pytest.mark.parametrize("code", TEB_ROUTE_POSITIVES)
+def test_teb_route_through_any_register(code):
+    rule = BUILTIN.get("ins_peb_access")
+    detections = BytePatternMatcher([rule]).scan(FILLER + h(code) + FILLER, base=0x1000)
+    assert hits(detections) == {("ins_peb_access", 0x1000 + len(FILLER))}
+
+
+@pytest.mark.parametrize("code", TEB_ROUTE_NEAR_MISSES)
+def test_teb_route_near_misses(code):
+    assert BytePatternMatcher([BUILTIN.get("ins_peb_access")]).scan(FILLER + h(code) + FILLER) == []
+
+
+def test_teb_route_patterns_keep_the_earlier_ones_first():
+    """The 1.0.5 patterns come first, so a site they matched keeps the same detail (and tag text)."""
+    patterns = BUILTIN.get("ins_peb_access").patterns
+    assert patterns[:7] == [
+        "64 A1 30 00 00 00",
+        "64 8B (05|0D|15|1D|25|2D|35|3D) 30 00 00 00",
+        "64 A1 18 00 00 00 [0-8] 8B (40|48|50|58|70|78) 30",
+        "65 48 8B (04|0C|14|1C|24|2C|34|3C) 25 60 00 00 00",
+        "65 4C 8B (04|0C|14|1C|24|2C|34|3C) 25 60 00 00 00",
+        "65 48 A1 60 00 00 00 00 00 00 00",
+        "65 48 8B (04|0C|14|1C|24|2C|34|3C) 25 30 00 00 00 [0-8] 48 8B (40|48|50|58|70|78) 60",
+    ]
+    assert len(patterns) == 7 + 20
+    data = h("65 48 8B 04 25 30 00 00 00 48 8B 40 60")
+    detection = BytePatternMatcher([BUILTIN.get("ins_peb_access")]).scan(data)[0]
+    assert detection.detail.endswith("match " + patterns[6])

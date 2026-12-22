@@ -384,11 +384,13 @@ def collect_code_regions(
                 notes.append("No executable segments or functions: scanned the whole view")
     regions: List[CodeRegion] = []
     total = 0
+    failed: List[Range] = []
     for start, end in _merge_ranges(ranges):
         position = start
         while position < end:
             if total >= max_bytes:
                 notes.append("Code larger than %d bytes: the remainder was not scanned" % max_bytes)
+                _note_failed_reads(notes, failed)
                 return regions, notes
             size = min(chunk, end - position, max_bytes - total)
             read_end = min(end, position + size + overlap)
@@ -399,9 +401,22 @@ def collect_code_regions(
             if data:
                 before, after = _region_context(bv, position, position + len(data), context)
                 regions.append(CodeRegion(position, bytes(data), before, after))
+            else:
+                failed.append((position, position + size))
             total += size
             position += size
+    _note_failed_reads(notes, failed)
     return regions, notes
+
+
+def _note_failed_reads(notes: List[str], failed: Sequence[Range]) -> None:
+    """One note for the chunks whose read raised or returned nothing (they were not scanned)."""
+    if not failed:
+        return
+    notes.append(
+        "Reading code failed for %d chunk(s) (%d byte(s), the first at %#x): they were not scanned"
+        % (len(failed), sum(end - start for start, end in failed), failed[0][0])
+    )
 
 
 def _region_context(bv: Any, start: int, end: int, length: int) -> Tuple[bytes, bytes]:
@@ -420,12 +435,22 @@ def _region_context(bv: Any, start: int, end: int, length: int) -> Tuple[bytes, 
     return before, after[: max(0, length)]
 
 
-def collect_strings(bv: Any, max_strings: int = MAX_STRINGS, max_chars: int = MAX_STRING_CHARS) -> List[StringRef]:
-    """Strings found by Binary Ninja's string analysis."""
+def collect_strings(
+    bv: Any,
+    max_strings: int = MAX_STRINGS,
+    max_chars: int = MAX_STRING_CHARS,
+    notes: Optional[List[str]] = None,
+) -> List[StringRef]:
+    """Strings found by Binary Ninja's string analysis.
+
+    At most ``max_strings`` strings are kept and each is cut to ``max_chars``
+    characters.  When ``notes`` is given, a line is appended for each of these
+    caps that dropped or shortened a string.
+    """
     result: List[StringRef] = []
+    dropped = 0
+    shortened = 0
     for ref in _safe_list(lambda: bv.strings):
-        if len(result) >= max_strings:
-            break
         try:
             value = ref.value
             start = ref.start
@@ -433,8 +458,25 @@ def collect_strings(bv: Any, max_strings: int = MAX_STRINGS, max_chars: int = MA
             continue
         if not isinstance(value, str) or not value or not isinstance(start, int) or start < 0:
             continue
+        if len(result) >= max_strings:
+            dropped += 1
+            continue
+        if len(value) > max_chars:
+            shortened += 1
         encoding = _STRING_ENCODINGS.get(_enum_name(getattr(ref, "type", None)), "ascii")
         result.append(StringRef(start, value[:max_chars], encoding))
+    if dropped:
+        _note(
+            notes,
+            "Binary Ninja found more than %d strings: only the first %d were scanned, %d more were not"
+            % (max_strings, max_strings, dropped),
+        )
+    if shortened:
+        _note(
+            notes,
+            "at least %d strings longer than %d characters were searched only in their first %d characters"
+            % (shortened, max_chars, max_chars),
+        )
     return result
 
 
@@ -653,7 +695,7 @@ def build_snapshot(
     _check(cancelled)
 
     _report(progress, "collecting strings")
-    strings = collect_strings(bv)
+    strings = collect_strings(bv, notes=notes)
     _check(cancelled)
 
     _report(progress, "collecting API references")

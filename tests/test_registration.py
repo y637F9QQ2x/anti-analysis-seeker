@@ -28,6 +28,10 @@ EXPECTED_SETTINGS = {
     "anti_analysis.maxDetections": ("number", 5000),
     "anti_analysis.customRulesPath": ("string", ""),
 }
+# Settings added after 1.0.1: they have no old key, so they declare no alias.
+ADDED_SETTINGS = {
+    "anti_analysis.maxPerRule": ("number", 200),
+}
 # The keys of releases up to 1.0.1, which the current keys replace.
 LEGACY_GROUP = "antiAnalysisSeeker"
 
@@ -84,7 +88,13 @@ def test_settings_are_registered(package_name):
     load_root(package_name)
     settings = binaryninja.Settings()
     assert binaryninja.Settings._groups == {"anti_analysis": MENU}
-    assert set(binaryninja.Settings._schema) == set(EXPECTED_SETTINGS)
+    assert set(binaryninja.Settings._schema) == set(EXPECTED_SETTINGS) | set(ADDED_SETTINGS)
+    for key, (kind, default) in ADDED_SETTINGS.items():
+        assert settings.contains(key), key
+        properties = binaryninja.Settings._schema[key]
+        assert properties["type"] == kind and properties["default"] == default
+        assert properties["ignore"] == ["SettingsProjectScope", "SettingsResourceScope"]
+        assert "aliases" not in properties
     for key, (kind, default) in EXPECTED_SETTINGS.items():
         assert settings.contains(key), key
         properties = binaryninja.Settings._schema[key]
@@ -105,6 +115,15 @@ def test_settings_follow_the_package_naming_rule(package_name):
         group, _, name = key.partition(".")
         assert group == "anti_analysis" and name and "." not in name, key
         assert plugin.legacy_key(key) == "antiAnalysisSeeker." + name
+
+
+def test_added_settings_take_nothing_from_an_old_key(package_name, no_alias_support):
+    """A key that no older release had is never filled from the old group."""
+    binaryninja.Settings._values[LEGACY_GROUP + ".maxPerRule"] = 5
+    load_root(package_name)
+    plugin = plugin_of(package_name)
+    assert binaryninja.Settings().get_integer("anti_analysis.maxPerRule") == 200
+    assert plugin.migrate_legacy_settings() == []
 
 
 OLD_VALUES = {

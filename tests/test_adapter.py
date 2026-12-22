@@ -352,6 +352,36 @@ def test_collect_strings(x86_sample, monkeypatch):
     assert bn_adapter.collect_strings(bv) == []
 
 
+def test_collect_strings_notes_its_caps(x86_sample):
+    bv, _functions = x86_sample
+    everything = bn_adapter.collect_strings(bv)
+    assert len(everything) > 2
+    notes = []
+    assert bn_adapter.collect_strings(bv, notes=notes) == everything
+    assert notes == []
+    notes = []
+    kept = bn_adapter.collect_strings(bv, max_strings=2, notes=notes)
+    assert kept == everything[:2]
+    assert notes == ["Binary Ninja found more than 2 strings: only the first 2 were scanned, %d more were not"
+                     % (len(everything) - 2)]
+    notes = []
+    short = bn_adapter.collect_strings(bv, max_chars=4, notes=notes)
+    longer = sum(1 for s in everything if len(s.value) > 4)
+    assert longer and all(len(s.value) <= 4 for s in short)
+    assert notes == ["at least %d strings longer than 4 characters were searched only in their first 4 characters"
+                     % longer]
+    # Without a notes list, the caps apply all the same.
+    assert bn_adapter.collect_strings(bv, max_strings=2) == kept
+
+
+def test_string_caps_reach_the_scan_notes(x86_sample, monkeypatch):
+    bv, _functions = x86_sample
+    monkeypatch.setattr(bn_adapter, "MAX_STRING_CHARS", 4)
+    monkeypatch.setattr(bn_adapter.collect_strings, "__defaults__", (bn_adapter.MAX_STRINGS, 4, None))
+    result = bn_adapter.scan_view(bv)
+    assert any("longer than 4 characters were searched only in their first 4" in note for note in result.notes)
+
+
 def test_collect_api_refs(x86_sample):
     bv, _functions = x86_sample
     refs, calls = bn_adapter.collect_api_refs(bv, RuleSet.builtin().api_names())
@@ -466,10 +496,12 @@ def test_unreadable_regions_are_skipped(x86_sample, monkeypatch):
     def failing_read(addr, length):
         raise RuntimeError("read failed")
 
+    # Nothing is scanned, and (since the reviewed improvements) the report says so.
+    unread = ["Reading code failed for 1 chunk(s) (4096 byte(s), the first at 0x401000): they were not scanned"]
     monkeypatch.setattr(bv, "read", failing_read)
-    assert bn_adapter.collect_code_regions(bv) == ([], [])
+    assert bn_adapter.collect_code_regions(bv) == ([], unread)
     monkeypatch.setattr(bv, "read", lambda addr, length: b"")
-    assert bn_adapter.collect_code_regions(bv) == ([], [])
+    assert bn_adapter.collect_code_regions(bv) == ([], unread)
 
     class NoBounds:
         segments = []
@@ -480,6 +512,33 @@ def test_unreadable_regions_are_skipped(x86_sample, monkeypatch):
             raise RuntimeError("no start")
 
     assert bn_adapter.collect_code_regions(NoBounds()) == ([], [])
+
+
+def test_failed_chunk_reads_are_noted_and_the_rest_is_scanned(x86_sample, monkeypatch):
+    bv, _functions = x86_sample
+    original = bv.read
+
+    def flaky_read(addr, length):
+        if 0x401300 <= addr < 0x401900:
+            raise RuntimeError("read failed")
+        return original(addr, length)
+
+    monkeypatch.setattr(bv, "read", flaky_read)
+    regions, notes = bn_adapter.collect_code_regions(bv, chunk=0x300, overlap=0x10)
+    assert [r.start for r in regions] == [0x401000, 0x401900, 0x401C00, 0x401F00]
+    assert notes == ["Reading code failed for 2 chunk(s) (1536 byte(s), the first at 0x401300): "
+                     "they were not scanned"]
+    # Hitting the byte cap still reports the chunks that failed before it.
+    capped, notes = bn_adapter.collect_code_regions(bv, chunk=0x300, overlap=0x10, max_bytes=0x700)
+    assert [r.start for r in capped] == [0x401000]
+    assert len(notes) == 2 and "not scanned" in notes[0] and notes[1].startswith("Reading code failed for 2 chunk(s)")
+
+
+def test_failed_reads_reach_the_scan_notes(x86_sample, monkeypatch):
+    bv, _functions = x86_sample
+    monkeypatch.setattr(bv, "read", lambda addr, length: b"")
+    result = bn_adapter.scan_view(bv)
+    assert any(note.startswith("Reading code failed for") for note in result.notes)
 
 
 class OddBlock:

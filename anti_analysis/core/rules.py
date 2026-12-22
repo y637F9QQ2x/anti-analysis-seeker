@@ -40,6 +40,38 @@ _NTSIT = ("NtSetInformationThread", "ZwSetInformationThread")
 _MODRM_DISP32 = "(05|0D|15|1D|25|2D|35|3D)"
 _MODRM_SIB = "(04|0C|14|1C|24|2C|34|3C)"
 _MODRM_EAX_DISP8 = "(40|48|50|58|70|78)"
+# Destination registers of the second step of a TEB route (all but ESP/EBP, as above).
+_TEB_ROUTE_DESTINATIONS = (0, 1, 2, 3, 6, 7)
+# Base registers a "register <- [base+disp8]" step can use without a SIB byte (all but ESP/R12).
+_TEB_ROUTE_BASES = (0, 1, 2, 3, 5, 6, 7)
+
+
+def _disp8_modrm(base: int) -> str:
+    """ModRM alternatives for "destination <- [base+disp8]" (mod=01, rm=``base``)."""
+    return "(" + "|".join("%02X" % (0x40 | (reg << 3) | base) for reg in _TEB_ROUTE_DESTINATIONS) + ")"
+
+
+def _teb_route_patterns() -> List[str]:
+    """TEB-route PEB loads whose second step reads through the register the first step loaded.
+
+    One pattern per base register, so the register written by ``mov reg, fs:[18h]`` /
+    ``mov reg, gs:[30h]`` is the base of the following ``mov dst, [reg+30h]`` /
+    ``mov dst, [reg+60h]``.  The EAX/RAX forms of 1.0.5 stay as they were (listed first).
+    """
+    patterns = []
+    for base in _TEB_ROUTE_BASES:
+        # x86: mov reg, fs:[18h] (8B /r disp32 form) ... mov dst, [reg+30h]
+        patterns.append("64 8B %02X 18 00 00 00 [0-8] 8B %s 30" % (0x05 | (base << 3), _disp8_modrm(base)))
+    for base in _TEB_ROUTE_BASES:
+        if base == 0:
+            continue  # RAX: the 1.0.5 pattern already covers it
+        # x64: mov reg, gs:[30h] ... mov dst, [reg+60h] (RAX..RDI base)
+        patterns.append("65 48 8B %02X 25 30 00 00 00 [0-8] (48|4C) 8B %s 60" % (0x04 | (base << 3), _disp8_modrm(base)))
+    for base in _TEB_ROUTE_BASES:
+        # x64: mov r8..r15, gs:[30h] ... mov dst, [r8..r15+60h] (REX.B set on the second step)
+        patterns.append("65 4C 8B %02X 25 30 00 00 00 [0-8] (49|4D) 8B %s 60" % (0x04 | (base << 3), _disp8_modrm(base)))
+    return patterns
+
 # Instructions that read the BeingDebugged byte (``lea`` only computes an address).
 _READS = ("mov", "movzx", "movsx", "cmp", "test", "and", "or", "xor", "add", "sub", "push", "bt")
 _FLAG_TESTS = ("and", "test", "cmp")
@@ -144,7 +176,8 @@ BUILTIN_RULES: Tuple[Rule, ...] = (
            "65 48 8B " + _MODRM_SIB + " 25 60 00 00 00",
            "65 4C 8B " + _MODRM_SIB + " 25 60 00 00 00",
            "65 48 A1 60 00 00 00 00 00 00 00",
-           "65 48 8B " + _MODRM_SIB + " 25 30 00 00 00 [0-8] 48 8B " + _MODRM_EAX_DISP8 + " 60"],
+           "65 48 8B " + _MODRM_SIB + " 25 30 00 00 00 [0-8] 48 8B " + _MODRM_EAX_DISP8 + " 60"]
+          + _teb_route_patterns(),
           2, 0.5,
           "Reads the PEB through FS:[30h]/GS:[60h] (directly or via the TEB), the first step of "
           "BeingDebugged/NtGlobalFlag/heap-flag checks."),
