@@ -9,6 +9,7 @@ from __future__ import annotations
 import bisect
 import contextlib
 import dataclasses
+import threading
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 import binaryninja as bn
@@ -807,6 +808,13 @@ def _has_tag(tags: Iterable[Any], type_name: str, data: str) -> bool:
     return False
 
 
+# Serializes tagging and tag removal: concurrent scans could otherwise both create the tag type
+# (Binary Ninja makes a new one on every create_tag_type call) or add the same tag twice.
+_TAG_LOCK = threading.RLock()
+# Upper bound for removing duplicate tag types of the same name (left by older versions).
+_MAX_TAG_TYPE_REMOVALS = 64
+
+
 @contextlib.contextmanager
 def _undo_group(bv: Any) -> Iterator[None]:
     """Make the edits inside one undo step; an exception inside reverts them."""
@@ -833,10 +841,10 @@ def apply_tags(bv: Any, detections: Sequence[Detection], type_name: str = TAG_TY
     """Tag each detection address once, as one undo step; returns the number of tags added."""
     if not detections:
         return 0
-    if bv.get_tag_type(type_name) is None:
-        bv.create_tag_type(type_name, icon)
     added = 0
-    with _undo_group(bv):
+    with _TAG_LOCK, _undo_group(bv):
+        if bv.get_tag_type(type_name) is None:
+            bv.create_tag_type(type_name, icon)
         for detection in detections:
             data = tag_text(detection)
             address = detection.offset
@@ -855,8 +863,15 @@ def apply_tags(bv: Any, detections: Sequence[Detection], type_name: str = TAG_TY
 
 
 def remove_tags(bv: Any, type_name: str = TAG_TYPE_NAME) -> bool:
-    """Remove the tag type created by this plugin (and with it all its tags)."""
-    if bv.get_tag_type(type_name) is None:
-        return False
-    bv.remove_tag_type(type_name)
-    return True
+    """Remove the tag type created by this plugin (and with it all its tags).
+
+    Duplicate tag types of the same name are removed as well.
+    """
+    with _TAG_LOCK:
+        if bv.get_tag_type(type_name) is None:
+            return False
+        for _attempt in range(_MAX_TAG_TYPE_REMOVALS):
+            bv.remove_tag_type(type_name)
+            if bv.get_tag_type(type_name) is None:
+                break
+        return True

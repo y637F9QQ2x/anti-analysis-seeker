@@ -278,6 +278,8 @@ class CodeRegion:
                 raise TypeError("region %s must be bytes-like" % name)
         if len(self.before) > self.start:
             raise ValueError("region context starts below address 0")
+        if self.start + len(self.data) > MASK64 + 1:
+            raise ValueError("region end must not exceed 2**64")
 
     @property
     def end(self) -> int:

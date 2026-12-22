@@ -33,7 +33,12 @@ def md_escape(text: object) -> str:
             out.append("\\" + char)
         elif not char.isprintable():
             code = ord(char)
-            out.append(("\\\\x%02x" % code) if code < 0x100 else ("\\\\u%04x" % (code & 0xFFFF)))
+            if code < 0x100:
+                out.append("\\\\x%02x" % code)
+            elif code < 0x10000:
+                out.append("\\\\u%04x" % code)
+            else:
+                out.append("\\\\U%08x" % code)
         else:
             out.append(char)
     return "".join(out)

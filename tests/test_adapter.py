@@ -1073,3 +1073,104 @@ def test_window_includes_an_earlier_block_that_overlaps_it(asm):
     index = bn_adapter.InstructionIndex(bv)
     before = dict(index.instructions_before(0x4000A0, 48, function.start))
     assert 0x400070 in before and before[0x400070][0].text == "push"
+
+
+# --------------------------------------------------------------------------
+# tag type creation joins the undo step; tagging is serialized
+# --------------------------------------------------------------------------
+def test_tag_type_creation_is_inside_the_undo_step(x86_sample, monkeypatch):
+    bv, _functions = x86_sample
+    detections = bn_adapter.scan_view(bv).detections
+    original = bv.create_tag_type
+    seen = []
+
+    def create_tag_type(name, icon):
+        seen.append((bv._undo_open is not None, bn_adapter._TAG_LOCK._is_owned()))
+        return original(name, icon)
+
+    monkeypatch.setattr(bv, "create_tag_type", create_tag_type)
+    assert bn_adapter.apply_tags(bv, detections) == len(detections)
+    assert seen == [(True, True)]
+    assert len(bv.undo_groups) == 1
+    assert bn_adapter.apply_tags(bv, detections) == 0
+    assert seen == [(True, True)]  # the type exists now: not created again
+
+
+def test_tag_type_creation_is_reverted_with_a_failed_batch(x86_sample, monkeypatch):
+    bv, functions = x86_sample
+    detections = bn_adapter.scan_view(bv).detections
+    created = []
+    original = bv.create_tag_type
+
+    def create_tag_type(name, icon):
+        created.append(bv._undo_open is not None)
+        return original(name, icon)
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("tagging failed")
+
+    monkeypatch.setattr(bv, "create_tag_type", create_tag_type)
+    monkeypatch.setattr(bv, "add_tag", fail)
+    for function in vars(functions).values():
+        monkeypatch.setattr(function, "add_tag", fail)
+    with pytest.raises(RuntimeError, match="tagging failed"):
+        bn_adapter.apply_tags(bv, detections)
+    assert created == [True]  # created inside the step that was reverted
+    assert len(bv.reverted_undo_groups) == 1 and bv.undo_groups == []
+
+
+def test_concurrent_apply_tags_create_one_tag_type(x86_sample, monkeypatch):
+    import threading
+
+    bv, _functions = x86_sample
+    detections = bn_adapter.scan_view(bv).detections
+    created = []
+    original_get = bv.get_tag_type
+    original_create = bv.create_tag_type
+    first_check = threading.Event()
+
+    def get_tag_type(name):
+        found = original_get(name)
+        first_check.set()
+        return found
+
+    def create_tag_type(name, icon):
+        created.append(name)
+        return original_create(name, icon)
+
+    monkeypatch.setattr(bv, "get_tag_type", get_tag_type)
+    monkeypatch.setattr(bv, "create_tag_type", create_tag_type)
+    results = []
+    workers = [threading.Thread(target=lambda: results.append(bn_adapter.apply_tags(bv, detections))) for _ in range(4)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(60)
+    assert first_check.is_set()
+    assert created == [bn_adapter.TAG_TYPE_NAME]
+    assert sorted(results) == [0, 0, 0, len(detections)]
+
+
+def test_remove_tags_removes_duplicate_tag_types(x86_sample, monkeypatch):
+    bv, _functions = x86_sample
+    duplicates = [object(), object(), object()]
+    removed = []
+    monkeypatch.setattr(bv, "get_tag_type", lambda name: duplicates[0] if duplicates else None)
+
+    def remove_tag_type(name):
+        removed.append(name)
+        duplicates.pop(0)
+
+    monkeypatch.setattr(bv, "remove_tag_type", remove_tag_type)
+    assert bn_adapter.remove_tags(bv) is True
+    assert removed == [bn_adapter.TAG_TYPE_NAME] * 3
+    assert bn_adapter.remove_tags(bv) is False
+
+
+def test_remove_tags_is_bounded_when_the_type_never_goes_away(x86_sample, monkeypatch):
+    bv, _functions = x86_sample
+    removed = []
+    monkeypatch.setattr(bv, "get_tag_type", lambda name: object())
+    monkeypatch.setattr(bv, "remove_tag_type", removed.append)
+    assert bn_adapter.remove_tags(bv) is True
+    assert len(removed) == bn_adapter._MAX_TAG_TYPE_REMOVALS

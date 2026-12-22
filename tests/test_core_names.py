@@ -18,6 +18,10 @@ from anti_analysis.core.names import MAX_NAME_LENGTH, is_identifier, normalize_a
         ("Sleep@", "Sleep"),
         ("IsDebuggerPresent@@", "IsDebuggerPresent"),
         ("@4", ""),
+        ("@KfAcquireSpinLock@4", "KfAcquireSpinLock"),  # fastcall decoration
+        ("hal!@KfReleaseSpinLock@8", "KfReleaseSpinLock"),
+        ("@_Foo@12", "_Foo"),
+        ("@", ""),
         ("  GetTickCount64\t", "GetTickCount64"),
         (b"Sleep", ""),
         (["Sleep"], ""),
@@ -52,3 +56,21 @@ def test_normalize_api_name_is_bounded():
 )
 def test_is_identifier_known_answers(text, expected):
     assert is_identifier(text) is expected
+
+
+def test_fastcall_rule_patterns_match():
+    from anti_analysis.core.matchers import ApiNameMatcher
+    from anti_analysis.core.models import ApiRef, Rule
+
+    rule = Rule(
+        id="api_fastcall",
+        name="fastcall",
+        category="ANTI_DEBUG",
+        description="test rule",
+        detection_type="API_CALL",
+        patterns=["@KfAcquireSpinLock@4"],
+        severity=3,
+    )
+    matcher = ApiNameMatcher([rule], allow_substring=False)
+    for name in ("@KfAcquireSpinLock@4", "KfAcquireSpinLock", "__imp_@KfAcquireSpinLock@4"):
+        assert [found.rule.id for found in matcher.match([ApiRef(0x10, name, "import")])] == ["api_fastcall"], name

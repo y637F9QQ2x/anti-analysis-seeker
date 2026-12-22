@@ -16,8 +16,8 @@ def normalize_api_name(name: object) -> str:
 
     Removes module qualifiers (``KERNEL32!``, ``kernel32.dll::``,
     ``KERNEL32:``), import prefixes (``__imp_``, ``j_`` ...), leading
-    underscores and decoration suffixes (``@0`` stdcall sizes, ``@IAT``,
-    ``@@GLIBC_2.2.5``).  Returns ``""`` for anything that is not a string.
+    underscores, the leading ``@`` of fastcall names and decoration suffixes
+    (``@0`` stdcall sizes, ``@IAT``, ``@@GLIBC_2.2.5``).  Returns ``""`` for anything that is not a string.
     """
     if not isinstance(name, str):
         return ""
@@ -33,6 +33,8 @@ def normalize_api_name(name: object) -> str:
                 text = text[len(prefix):]
                 changed = True
     text = text.lstrip("_")
+    if len(text) > 1 and text[0] == "@" and (text[1].isalpha() or text[1] in "_?$"):
+        text = text[1:]  # fastcall decoration: @KfAcquireSpinLock@4
     if "@" in text:
         text = text.split("@", 1)[0]
     return text.strip()

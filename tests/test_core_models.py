@@ -237,6 +237,13 @@ class TestInputModels:
         with pytest.raises(ValueError):
             CodeRegion(-1, b"")
 
+    def test_code_region_must_end_within_64_bits(self):
+        assert CodeRegion(MASK64 - 3, b"abcd").end == MASK64 + 1  # the last byte is at 2**64 - 1
+        with pytest.raises(ValueError, match="2\\*\\*64"):
+            CodeRegion(MASK64 - 3, b"abcde")
+        with pytest.raises(ValueError, match="2\\*\\*64"):
+            CodeRegion(MASK64, b"ab")
+
     def test_code_region_context(self):
         region = CodeRegion(0x1000, b'ab', bytearray(b'C'), memoryview(b'NN'))
         assert (region.before, region.after, region.end) == (b'C', b'NN', 0x1002)

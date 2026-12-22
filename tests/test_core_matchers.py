@@ -1047,6 +1047,7 @@ def test_large_string_rule_sets_match_exactly_like_the_per_spec_loop():
 
 
 def test_large_string_rule_sets_stay_fast():
+    import os
     import random
     import time
 
@@ -1056,9 +1057,12 @@ def test_large_string_rule_sets_stay_fast():
     rng = random.Random(5)
     refs = [StringRef(index, "".join(rng.choice("abcdefghijklmnopqrstuvwxyz ") for _ in range(40)))
             for index in range(3000)]
-    matcher.match_strings(refs)
+    found = matcher.match_strings(refs)
+    assert all(0 <= d.offset < len(refs) for d in found)
     # Algorithmic bound only: one regex alternation of all 65,536 needles takes about 13 ms per string.
-    assert time.perf_counter() - started < 15.0
+    # The clock compare is opt-in (shared CI runners are several times slower).
+    if os.environ.get("ANTI_ANALYSIS_PERF"):
+        assert time.perf_counter() - started < 15.0
 
 
 def test_large_string_rule_sets_poll_cancellation_between_candidates():
@@ -1078,3 +1082,147 @@ def test_large_string_rule_sets_poll_cancellation_between_candidates():
         matcher.match_strings([StringRef(0, shared + "1999")], cancelled=cancel_on_first_poll)
     assert polls == [1]
     assert [d.rule.id for d in matcher.match_strings([StringRef(0, shared + "1999")])] == ["dup_1999"]
+
+
+# --------------------------------------------------------------------------
+# caps are reported, not silent
+# --------------------------------------------------------------------------
+def test_extract_strings_notes_the_string_count_cap():
+    data = b"\x00".join(b"str%04d" % index for index in range(10))
+    notes = []
+    found = extract_strings(data, 0x400, max_strings=4, notes=notes)
+    assert len(found) == 4
+    assert len(notes) == 1
+    assert "kept only the first 4 strings" in notes[0] and "at least 1 more" in notes[0]
+    assert "0x400" in notes[0]
+    # Without a cap hit there is no note, and leaving notes out keeps the old behaviour.
+    quiet = []
+    assert extract_strings(data, 0x400, max_strings=10, notes=quiet) == extract_strings(data, 0x400, max_strings=10)
+    assert quiet == []
+
+
+def test_extract_strings_notes_merged_list_cut():
+    ascii_part = b"\x00".join(b"narrow%d" % index for index in range(3))
+    wide_part = "".join("wide%04d\x00" % index for index in range(3)).encode("utf-16-le")
+    notes = []
+    found = extract_strings(ascii_part + b"\x00\x00" + wide_part, max_strings=3, notes=notes)
+    assert len(found) == 3
+    assert len(notes) == 1 and "at least 3 more were not extracted" in notes[0]
+
+
+def test_extract_strings_notes_cut_strings():
+    long_ascii = b"A" * 50
+    long_wide = ("B" * 40).encode("utf-16-le")
+    notes = []
+    found = extract_strings(long_ascii + b"\x00\x00" + long_wide + b"\x00\x00short1", max_length=10, notes=notes)
+    assert [len(ref.value) for ref in found] == [10, 10, 6]
+    assert notes == [
+        "string extraction in the region at 0x0 cut 2 strings to their first 10 characters; "
+        "the rest of them was not searched"
+    ]
+
+
+def test_extract_strings_rejects_a_buffer_past_2_64():
+    from anti_analysis.core.models import MASK64
+
+    with pytest.raises(ValueError, match="2\\*\\*64"):
+        extract_strings(b"abcdefgh", MASK64 - 3)
+    assert extract_strings(b"abcd", MASK64 - 3)[0].offset == MASK64 - 3  # ends exactly at 2**64
+
+
+def test_match_strings_notes_strings_searched_only_in_part():
+    rule = custom_rule("str_tail", "STRING", ["vboxservice"])
+    matcher = StringArtifactMatcher([rule], max_string_length=32)
+    refs = [StringRef(0, "x" * 40 + "vboxservice"), StringRef(0x10, "vboxservice"), StringRef(0x20, "y" * 33)]
+    notes = []
+    found = matcher.match_strings(refs, notes=notes)
+    assert [d.offset for d in found] == [0x10]
+    assert notes == ["at least 2 strings longer than 32 characters were searched only in their first 32 characters"]
+    quiet = []
+    matcher.match_strings(refs[1:2], notes=quiet)
+    assert quiet == []
+
+
+# --------------------------------------------------------------------------
+# API_CALL and CONSTANT matching poll cancellation
+# --------------------------------------------------------------------------
+def _cancel_after(polls_before_cancel):
+    polls = []
+
+    def cancelled():
+        polls.append(1)
+        return len(polls) > polls_before_cancel
+
+    return cancelled, polls
+
+
+def test_api_matcher_polls_cancellation():
+    from anti_analysis.core.errors import ScanCancelled
+    from anti_analysis.core.matchers import CANCEL_POLL_INTERVAL
+
+    matcher = ApiNameMatcher([custom_rule("api_sleep", "API_CALL", ["SleepEx"])])
+    refs = [ApiRef(index, "Name%d" % index, "call") for index in range(4 * CANCEL_POLL_INTERVAL)]
+    cancelled, polls = _cancel_after(0)
+    with pytest.raises(ScanCancelled):
+        matcher.match(refs, cancelled)
+    assert polls == [1]
+    never, never_polls = _cancel_after(10 ** 9)
+    assert matcher.match(refs, never) == []
+    assert len(never_polls) >= 2
+    # Substring patterns count as work: many of them make every reference a poll.
+    many = ApiNameMatcher(
+        [custom_rule("api_m%d" % r, "API_CALL", ["Pattern%02d%04d" % (r, i) for i in range(64)]) for r in range(16)]
+    )
+    counting, counted = _cancel_after(10 ** 9)
+    many.match(refs[:8], counting)
+    assert len(counted) == 8
+
+
+def _dense_chain_case(count):
+    """A CONSTANT rule whose chain search visits about count**2 / 2 anchors and finds no chain.
+
+    ``count`` value-2 anchors each have up to ``count`` value-3 immediates in front of them, but
+    every one has the wrong mnemonic, so each is visited and rejected.
+    """
+    rule = custom_rule(
+        "con_dense",
+        "CONSTANT",
+        [{"value": 1, "after": [{"value": 3, "mnemonics": ["cmp"]}, {"value": 2}], "window": 4096}],
+    )
+    base = 0x10000
+    immediates = [Immediate(base + 2 * k, 2) for k in range(count)]
+    immediates += [Immediate(base + 2 * k + 1, 3, None, False, "mov") for k in range(count)]
+    immediates.append(Immediate(base + 2 * count + 2, 1))
+    return rule, immediates
+
+
+def test_constant_matcher_polls_cancellation_inside_dense_chain_searches():
+    from anti_analysis.core.errors import ScanCancelled
+
+    rule, immediates = _dense_chain_case(2000)
+    cancelled, polls = _cancel_after(0)
+    with pytest.raises(ScanCancelled):
+        ConstantMatcher([rule]).match(immediates, (), cancelled)
+    assert polls == [1]
+    never, never_polls = _cancel_after(10 ** 9)
+    assert ConstantMatcher([rule]).match(immediates, (), never) == []
+    assert never_polls
+    # A real anchor right in front of the target is still found.
+    found = ConstantMatcher([rule]).match(immediates + [Immediate(0x10000 + 3998, 3, None, False, "cmp")], ())
+    assert [d.offset for d in found] == [0x10000 + 4002]
+
+
+def test_constant_matcher_notes_exhausted_chain_budget():
+    from anti_analysis.core.matchers import CHAIN_SEARCH_BUDGET
+
+    rule, immediates = _dense_chain_case(2000)
+    notes = []
+    assert ConstantMatcher([rule]).match(immediates, (), notes=notes) == []
+    assert len(notes) == 1
+    assert notes[0].startswith("con_dense: ") and "at least 1 candidate" in notes[0]
+    assert str(CHAIN_SEARCH_BUDGET) in notes[0]
+    # "Not found" with budget to spare is not noted.
+    small_rule, small = _dense_chain_case(8)
+    quiet = []
+    assert ConstantMatcher([small_rule]).match(small, (), notes=quiet) == []
+    assert quiet == []

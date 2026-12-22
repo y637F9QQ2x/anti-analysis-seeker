@@ -135,13 +135,16 @@ def scan(
     """Run all matchers over ``snapshot`` and return the filtered detections.
 
     ``result.notes`` names every byte-pattern cap that left matches unexamined
-    or unreported (see :meth:`BytePatternMatcher.scan`).
+    or unreported (see :meth:`BytePatternMatcher.scan`), every constant rule
+    whose anchor search ran out of budget (see :meth:`ConstantMatcher.match`)
+    and strings searched only in part (see
+    :meth:`StringArtifactMatcher.match_strings`).
     """
     rules = RuleSet.builtin() if ruleset is None else ruleset
     opts = ScanOptions() if options is None else options
     active = rules.filter(categories=opts.categories, min_severity=opts.min_severity)
     raw: List[Detection] = []
-    byte_notes: List[str] = []
+    notes: List[str] = []
 
     _check(cancelled)
     _report(progress, "matching byte patterns")
@@ -153,7 +156,7 @@ def scan(
                     region.data,
                     region.start,
                     snapshot.instruction_filter,
-                    byte_notes,
+                    notes,
                     cancelled,
                     region.before,
                     region.after,
@@ -162,19 +165,25 @@ def scan(
             _check(cancelled)
 
     _report(progress, "matching API references")
-    raw.extend(ApiNameMatcher(active.by_type(DetectionType.API_CALL)).match(snapshot.api_refs))
+    raw.extend(ApiNameMatcher(active.by_type(DetectionType.API_CALL)).match(snapshot.api_refs, cancelled))
     _check(cancelled)
 
     _report(progress, "matching constants")
-    raw.extend(ConstantMatcher(active.by_type(DetectionType.CONSTANT)).match(snapshot.immediates, snapshot.api_refs))
+    raw.extend(
+        ConstantMatcher(active.by_type(DetectionType.CONSTANT)).match(
+            snapshot.immediates, snapshot.api_refs, cancelled, notes
+        )
+    )
     _check(cancelled)
 
     _report(progress, "matching strings")
-    raw.extend(StringArtifactMatcher(active.by_type(DetectionType.STRING)).match_strings(snapshot.strings, cancelled))
+    raw.extend(
+        StringArtifactMatcher(active.by_type(DetectionType.STRING)).match_strings(snapshot.strings, cancelled, notes)
+    )
     _check(cancelled)
 
     result = finalize(raw, opts)
-    result.notes = byte_notes
+    result.notes = notes
     result.stats = {
         "rules": len(active),
         "regions": len(snapshot.regions),
@@ -199,15 +208,20 @@ def scan_buffer(
     Byte patterns are matched anywhere in the buffer, strings are extracted
     (ASCII and UTF-16LE) and identifier-like strings are matched as API names.
     CONSTANT rules need instruction operands and therefore never match here.
+    ``result.notes`` also names the strings the extraction caps dropped or cut
+    (see :func:`extract_strings`).
     """
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError("data must be bytes, bytearray or memoryview")
     region = CodeRegion(base, bytes(data))
-    strings = extract_strings(region.data, region.start, min_string_length)
+    string_notes: List[str] = []
+    strings = extract_strings(region.data, region.start, min_string_length, notes=string_notes)
     snapshot = BinarySnapshot(
         regions=[region],
         strings=strings,
         api_refs=api_refs_from_strings(strings),
         immediates=[],
     )
-    return scan(snapshot, ruleset, options)
+    result = scan(snapshot, ruleset, options)
+    result.notes = string_notes + result.notes
+    return result

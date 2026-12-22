@@ -143,6 +143,7 @@ def test_sort_and_summary():
         ("two\nlines\r\tend", "two lines  end"),
         ("nul\x00bell\x07", "nul\\\\x00bell\\\\x07"),
         ("zero\u200bwidth", "zero\\\\u200bwidth"),
+        ("tag\U000e0001end", "tag\\\\U000e0001end"),  # above U+FFFF: all bits are kept
         (42, "42"),
     ],
 )

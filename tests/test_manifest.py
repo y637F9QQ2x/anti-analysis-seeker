@@ -116,7 +116,7 @@ def test_type_list(manifest):
 
 def test_version(manifest):
     assert VERSION_RE.fullmatch(manifest["version"])
-    assert manifest["version"] == "1.0.4"
+    assert manifest["version"] == "1.0.5"
     with open(os.path.join(REPO, "anti_analysis", "__init__.py"), encoding="utf-8") as handle:
         tree = ast.parse(handle.read())
     versions = [
@@ -193,6 +193,7 @@ def test_ci_and_release_workflows():
     with open(os.path.join(workflows, "ci.yml"), encoding="utf-8") as handle:
         ci = handle.read()
     assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert "macos" not in ci.lower()
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "fail-fast: false" in ci
     assert 'python -m pip install pytest "coverage[toml]"' in ci

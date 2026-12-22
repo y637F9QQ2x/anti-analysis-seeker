@@ -252,3 +252,69 @@ class TestCapsAndCancellation:
         assert phases[-1] == "matching strings" and len(calls) == 5
         result = scan(snapshot, only_strings, options=ScanOptions(max_per_rule=5000), cancelled=lambda: False)
         assert len(result.detections) == 3000
+
+
+# --------------------------------------------------------------------------
+# caps and cancellation of the later phases
+# --------------------------------------------------------------------------
+def test_scan_buffer_notes_string_extraction_caps(monkeypatch):
+    from anti_analysis.core import scanner as scanner_module
+
+    original = scanner_module.extract_strings
+
+    def capped(data, base=0, min_length=4, **kwargs):
+        return original(data, base, min_length, max_strings=2, max_length=8, **kwargs)
+
+    monkeypatch.setattr(scanner_module, "extract_strings", capped)
+    data = b"VBoxService.exe\x00SbieDll.dll\x00vmtoolsd.exe\x00"
+    result = scan_buffer(data, 0x5000)
+    assert result.stats["strings"] == 2
+    assert any("kept only the first 2 strings" in note and "at least 1 more" in note for note in result.notes)
+    assert any("cut 2 strings to their first 8 characters" in note for note in result.notes)
+
+
+def test_scan_buffer_rejects_a_buffer_past_2_64():
+    from anti_analysis.core.models import MASK64
+
+    with pytest.raises(ValueError, match="2\\*\\*64"):
+        scan_buffer(b"\x0f\x31VBoxService", MASK64 - 3)
+
+
+def test_scan_notes_strings_searched_only_in_part():
+    snapshot = BinarySnapshot(regions=[], strings=[StringRef(0x10, "x" * 5000 + "VBoxService")], api_refs=[], immediates=[])
+    result = scan(snapshot)
+    assert result.detections == []
+    assert any("searched only in their first 4096 characters" in note for note in result.notes)
+
+
+def test_cancellation_inside_api_and_constant_matching():
+    from anti_analysis.core.matchers import CANCEL_POLL_INTERVAL
+
+    for phase, snapshot in (
+        (
+            "matching API references",
+            BinarySnapshot(
+                regions=[],
+                strings=[],
+                api_refs=[ApiRef(i, "Name%d" % i, "call") for i in range(2 * CANCEL_POLL_INTERVAL)],
+                immediates=[],
+            ),
+        ),
+        (
+            "matching constants",
+            BinarySnapshot(
+                regions=[],
+                strings=[],
+                api_refs=[],
+                immediates=[Immediate(i, 7, None, False, "push") for i in range(2 * CANCEL_POLL_INTERVAL)],
+            ),
+        ),
+    ):
+        phases = []
+
+        def cancel_inside(phase=phase, phases=phases):
+            return bool(phases) and phases[-1] == phase
+
+        with pytest.raises(ScanCancelled):
+            scan(snapshot, progress=phases.append, cancelled=cancel_inside)
+        assert phases[-1] == phase

@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from .errors import ScanCancelled
-from .models import ApiRef, Detection, DetectionType, Immediate, Rule, StringRef
+from .models import MASK64, ApiRef, Detection, DetectionType, Immediate, Rule, StringRef
 from .names import is_identifier, normalize_api_name
 from .patterns import (
     AnchorSpec,
@@ -294,12 +294,23 @@ class ApiNameMatcher:
     def matches(self, name: str) -> bool:
         return bool(self.classify(name))
 
-    def match(self, refs: Iterable[ApiRef]) -> List[Detection]:
+    def match(self, refs: Iterable[ApiRef], cancelled: Optional[Callable[[], bool]] = None) -> List[Detection]:
+        """Detections for ``refs``.
+
+        ``cancelled`` is polled about every ``CANCEL_POLL_INTERVAL`` units of
+        work (one per reference plus one per substring pattern it is checked
+        against); :class:`ScanCancelled` is raised when it returns true.
+        """
         entries: List[Tuple[ApiRef, Rule, str, str, Tuple[str, str]]] = []
+        work = 0
         for ref in refs:
             if not isinstance(ref, ApiRef):
                 raise TypeError("expected ApiRef, got " + type(ref).__name__)
             allow_substring = False if ref.kind == "string" else None
+            work += 1 + (len(self._substrings) if self.allow_substring and ref.kind != "string" else 0)
+            if work >= CANCEL_POLL_INTERVAL:
+                work = 0
+                _check_cancelled(cancelled)
             for rule, pattern, how in self.classify(ref.name, allow_substring):
                 key = (rule.id, normalize_api_name(ref.name).lower())
                 entries.append((ref, rule, pattern, how, key))
@@ -352,6 +363,9 @@ class _ImmediateIndex:
             grouped.setdefault(immediate.value, set()).add(immediate)
         self._items: Dict[int, List[Immediate]] = {}
         self._offsets: Dict[int, List[int]] = {}
+        # Set by find_chain: candidates it visited, and whether its search budget ran out.
+        self.last_visits = 0
+        self.last_exhausted = False
         for value, items in grouped.items():
             ordered = sorted(
                 items, key=lambda i: (i.offset, i.memory, i.segment or "", i.mnemonic, i.base or "", i.dest or "")
@@ -373,8 +387,14 @@ class _ImmediateIndex:
 
         With ``same_register`` every element must use the register written by
         the element before it (see :func:`registers_linked`).
+
+        At most ``CHAIN_SEARCH_BUDGET`` candidates are visited.  Afterwards
+        ``last_visits`` holds the number visited and ``last_exhausted`` is true
+        when the budget ran out, so a ``None`` result means "not fully
+        examined" rather than "no chain exists".
         """
         budget = [CHAIN_SEARCH_BUDGET]
+        self.last_exhausted = False
 
         def search(level: int, following: Immediate) -> Optional[List[Immediate]]:
             spec = anchors[level]
@@ -402,7 +422,10 @@ class _ImmediateIndex:
                     return prefix + [candidate]
             return None
 
-        return search(len(anchors) - 1, target)
+        chain = search(len(anchors) - 1, target)
+        self.last_visits = CHAIN_SEARCH_BUDGET - max(budget[0], -1)
+        self.last_exhausted = chain is None and budget[0] < 0
+        return chain
 
 
 def registers_linked(previous: Immediate, current: Immediate) -> bool:
@@ -459,7 +482,22 @@ class ConstantMatcher:
     def rules(self) -> List[Rule]:
         return [rule for rule, _specs in self._entries]
 
-    def match(self, immediates: Iterable[Immediate], api_refs: Iterable[ApiRef] = ()) -> List[Detection]:
+    def match(
+        self,
+        immediates: Iterable[Immediate],
+        api_refs: Iterable[ApiRef] = (),
+        cancelled: Optional[Callable[[], bool]] = None,
+        notes: Optional[List[str]] = None,
+    ) -> List[Detection]:
+        """Detections for ``immediates`` (``api_refs`` supply the ``near_api`` calls).
+
+        ``cancelled`` is polled about every ``CANCEL_POLL_INTERVAL`` units of
+        work (one per candidate immediate plus one per anchor candidate an
+        ``after`` chain search visits).  When ``notes`` is given, a line is
+        appended for every rule whose chain search ran out of its budget of
+        ``CHAIN_SEARCH_BUDGET`` visits for some candidates, which were then not
+        reported.
+        """
         index = _ImmediateIndex(immediates)
         calls = sorted(
             (
@@ -471,27 +509,39 @@ class ConstantMatcher:
         )
         call_offsets = [item[0] for item in calls]
         results: List[Detection] = []
+        work = 0
         for rule, specs in self._entries:
             used_offsets: Set[int] = set()
             used_contexts: Set[Tuple[str, int]] = set()
+            exhausted = 0
             for spec, near in specs:
                 for immediate in index.with_value(spec.value):
+                    work += 1
+                    if work >= CANCEL_POLL_INTERVAL:
+                        work = 0
+                        _check_cancelled(cancelled)
                     if immediate.offset in used_offsets or not spec.anchor.accepts(immediate):
                         continue
-                    notes: List[str] = []
+                    parts: List[str] = []
                     contexts: List[Tuple[str, int]] = []
                     if spec.after:
                         chain = index.find_chain(spec.after, immediate, spec.window, spec.same_register)
+                        work += index.last_visits
+                        if work >= CANCEL_POLL_INTERVAL:
+                            work = 0
+                            _check_cancelled(cancelled)
                         if chain is None:
+                            if index.last_exhausted:
+                                exhausted += 1
                             continue
                         contexts.append(("anchor", chain[-1].offset))
-                        notes.append("after " + ", ".join(describe_immediate(item) for item in chain))
+                        parts.append("after " + ", ".join(describe_immediate(item) for item in chain))
                     if near:
                         call = _find_call(calls, call_offsets, near, immediate.offset, spec.window)
                         if call is None:
                             continue
                         contexts.append(("call", call[0]))
-                        notes.append(
+                        parts.append(
                             "%d bytes before call to %s at %#x"
                             % (call[0] - immediate.offset, printable(call[2], 60), call[0])
                         )
@@ -500,10 +550,15 @@ class ConstantMatcher:
                     used_contexts.update(contexts)
                     used_offsets.add(immediate.offset)
                     detail = describe_immediate(immediate, with_address=False)
-                    if notes:
-                        detail += " " + "; ".join(notes)
+                    if parts:
+                        detail += " " + "; ".join(parts)
                     confidence = rule.confidence if spec.confidence is None else spec.confidence
                     results.append(Detection(immediate.offset, rule, detail, confidence, "immediate"))
+            if exhausted and notes is not None:
+                notes.append(
+                    "%s: the anchor search ran out of its budget of %d visits for at least %d candidate "
+                    "immediates; they were not fully examined and not reported" % (rule.id, CHAIN_SEARCH_BUDGET, exhausted)
+                )
         return results
 
 
@@ -598,10 +653,18 @@ def extract_strings(
     min_length: int = 4,
     max_strings: int = MAX_EXTRACTED_STRINGS,
     max_length: int = MAX_STRING_CHARS,
+    notes: Optional[List[str]] = None,
 ) -> List[StringRef]:
-    """Extract printable ASCII and UTF-16LE strings of at least ``min_length`` characters."""
+    """Extract printable ASCII and UTF-16LE strings of at least ``min_length`` characters.
+
+    At most ``max_strings`` strings are returned and each is cut to
+    ``max_length`` characters.  When ``notes`` is given, a line is appended
+    whenever one of these caps drops strings or characters.
+    """
     buffer = _as_bytes(data)
     base = _check_base(base)
+    if base + len(buffer) > MASK64 + 1:
+        raise ValueError("base + len(data) must not exceed 2**64")
     if isinstance(min_length, bool) or not isinstance(min_length, int) or not 1 <= min_length <= 256:
         raise ValueError("min_length must be an integer from 1 to 256")
     if isinstance(max_strings, bool) or not isinstance(max_strings, int) or max_strings < 0:
@@ -614,15 +677,23 @@ def extract_strings(
     narrow: List[StringRef] = []
     narrow_starts: List[int] = []
     narrow_ends: List[int] = []
-    for start, end in _runs(ascii_re, _ASCII_RUN, buffer, 1, min_length):
+    cut: Set[Tuple[int, str]] = set()
+    unextracted = 0
+    ascii_runs = _runs(ascii_re, _ASCII_RUN, buffer, 1, min_length)
+    for start, end in ascii_runs:
         text = buffer[start : min(end, start + max_length)].decode("ascii")
         narrow.append(StringRef(base + start, text, "ascii"))
+        if end - start > max_length:
+            cut.add((base + start, "ascii"))
         narrow_starts.append(start)
         narrow_ends.append(end)
         if len(narrow) >= max_strings:
+            if next(ascii_runs, None) is not None:
+                unextracted += 1
             break
     wide: List[StringRef] = []
-    for start, end in _runs(utf16_re, _UTF16_RUN, buffer, 2, min_length):
+    wide_runs = _runs(utf16_re, _UTF16_RUN, buffer, 2, min_length)
+    for start, end in wide_runs:
         # "abc.exe\0" followed by a UTF-16 string makes the last ASCII character
         # look like the first UTF-16 one; skip characters inside an ASCII string.
         slot = bisect.bisect_right(narrow_starts, start) - 1
@@ -633,10 +704,29 @@ def extract_strings(
                 continue
         text = buffer[start : min(end, start + 2 * max_length)].decode("utf-16-le")
         wide.append(StringRef(base + start, text, "utf-16"))
+        if (end - start) // 2 > max_length:
+            cut.add((base + start, "utf-16"))
         if len(wide) >= max_strings:
+            # Not counted exactly: a later run may still lie inside an ASCII string.
+            if next(wide_runs, None) is not None:
+                unextracted += 1
             break
     merged = sorted(narrow + wide, key=lambda ref: (ref.offset, ref.encoding))
-    return merged[:max_strings]
+    kept = merged[:max_strings]
+    if notes is not None:
+        dropped = len(merged) - len(kept) + unextracted
+        if dropped:
+            notes.append(
+                "string extraction in the region at %#x kept only the first %d strings; "
+                "at least %d more were not extracted" % (base, max_strings, dropped)
+            )
+        shortened = sum(1 for ref in kept if (ref.offset, ref.encoding) in cut)
+        if shortened:
+            notes.append(
+                "string extraction in the region at %#x cut %d strings to their first %d characters; "
+                "the rest of them was not searched" % (base, shortened, max_length)
+            )
+    return kept
 
 
 def api_refs_from_strings(strings: Iterable[StringRef]) -> List[ApiRef]:
@@ -747,14 +837,23 @@ class StringArtifactMatcher:
         self,
         strings: Iterable[StringRef],
         cancelled: Optional[Callable[[], bool]] = None,
+        notes: Optional[List[str]] = None,
     ) -> List[Detection]:
-        """Detections for ``strings``.  ``cancelled`` is polled every ``CANCEL_POLL_INTERVAL`` strings."""
+        """Detections for ``strings``.  ``cancelled`` is polled every ``CANCEL_POLL_INTERVAL`` strings.
+
+        Only the first ``max_string_length`` characters of a string are
+        searched.  When ``notes`` is given and a string was longer, a line
+        with the number of such strings is appended.
+        """
         results: List[Detection] = []
+        shortened = 0
         for count, ref in enumerate(strings):
             if count and not count % CANCEL_POLL_INTERVAL:
                 _check_cancelled(cancelled)
             if not isinstance(ref, StringRef):
                 raise TypeError("expected StringRef, got " + type(ref).__name__)
+            if len(ref.value) > self.max_string_length:
+                shortened += 1
             value = ref.value[: self.max_string_length]
             if not value:
                 continue
@@ -773,6 +872,11 @@ class StringArtifactMatcher:
                     detail = _string_detail(value, folded, index, spec)
                     results.append(Detection(ref.offset, rule, detail, confidence, "string"))
                     break
+        if shortened and notes is not None:
+            notes.append(
+                "at least %d strings longer than %d characters were searched only in their first %d characters"
+                % (shortened, self.max_string_length, self.max_string_length)
+            )
         return results
 
     def _match_indexed(
