@@ -116,7 +116,7 @@ def test_type_list(manifest):
 
 def test_version(manifest):
     assert VERSION_RE.fullmatch(manifest["version"])
-    assert manifest["version"] == "1.0.5"
+    assert manifest["version"] == "1.1.0"
     with open(os.path.join(REPO, "anti_analysis", "__init__.py"), encoding="utf-8") as handle:
         tree = ast.parse(handle.read())
     versions = [
