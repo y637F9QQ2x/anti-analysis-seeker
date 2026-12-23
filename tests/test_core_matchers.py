@@ -1285,6 +1285,20 @@ def test_teb_route_near_misses(code):
     assert BytePatternMatcher([BUILTIN.get("ins_peb_access")]).scan(FILLER + h(code) + FILLER) == []
 
 
+@pytest.mark.parametrize("direct, pattern_index", [
+    ("64 A1 30 00 00 00", 0),        # mov eax, fs:[30h]
+    ("64 8B 15 30 00 00 00", 1),     # mov edx, fs:[30h]
+])
+def test_teb_route_gap_does_not_swallow_a_direct_peb_load(direct, pattern_index):
+    """A direct fs:[30h] load between the two TEB-route steps keeps its 1.0.5 address and detail."""
+    rule = BUILTIN.get("ins_peb_access")
+    code = h("64 8B 0D 18 00 00 00 " + direct + " 8B 49 30")
+    detections = BytePatternMatcher([rule]).scan(code, base=0x1000)
+    assert [(d.offset, d.detail) for d in detections] == [
+        (0x1007, "bytes " + direct + " match " + rule.patterns[pattern_index])
+    ]
+
+
 def test_teb_route_patterns_keep_the_earlier_ones_first():
     """The 1.0.5 patterns come first, so a site they matched keeps the same detail (and tag text)."""
     patterns = BUILTIN.get("ins_peb_access").patterns

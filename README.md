@@ -159,7 +159,7 @@ Known limitations:
 - **Reported detections are capped.** Each rule reports at most `anti_analysis.maxPerRule`
   detections (default 200, lowest addresses kept) and the report at most
   `anti_analysis.maxDetections` (default 5000, most severe kept). The report notes how many
-  detections each limit omitted.
+  detections of each rule the limits omitted, and the total.
 - **Strings are capped.** At most 500,000 strings of Binary Ninja's string list are scanned,
   and only the first 4,096 characters of each. The report notes how many strings either cap
   dropped or shortened.

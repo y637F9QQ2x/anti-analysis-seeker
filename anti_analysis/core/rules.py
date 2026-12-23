@@ -60,8 +60,10 @@ def _teb_route_patterns() -> List[str]:
     """
     patterns = []
     for base in _TEB_ROUTE_BASES:
-        # x86: mov reg, fs:[18h] (8B /r disp32 form) ... mov dst, [reg+30h]
-        patterns.append("64 8B %02X 18 00 00 00 [0-8] 8B %s 30" % (0x05 | (base << 3), _disp8_modrm(base)))
+        # x86: mov reg, fs:[18h] (8B /r disp32 form) ... mov dst, [reg+30h].  The gap stays below
+        # 6 bytes so it cannot hold a whole direct fs:[30h] load (6 or 7 bytes), which must keep
+        # its own detection at its own address.
+        patterns.append("64 8B %02X 18 00 00 00 [0-5] 8B %s 30" % (0x05 | (base << 3), _disp8_modrm(base)))
     for base in _TEB_ROUTE_BASES:
         if base == 0:
             continue  # RAX: the 1.0.5 pattern already covers it

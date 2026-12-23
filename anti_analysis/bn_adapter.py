@@ -401,6 +401,9 @@ def collect_code_regions(
             if data:
                 before, after = _region_context(bv, position, position + len(data), context)
                 regions.append(CodeRegion(position, bytes(data), before, after))
+                if len(data) < size:
+                    # A short read: the rest of this chunk was not read, so it was not scanned.
+                    failed.append((position + len(data), position + size))
             else:
                 failed.append((position, position + size))
             total += size
@@ -445,21 +448,24 @@ def collect_strings(
 
     At most ``max_strings`` strings are kept and each is cut to ``max_chars``
     characters.  When ``notes`` is given, a line is appended for each of these
-    caps that dropped or shortened a string.
+    caps that dropped or shortened a string.  Entries past the cap are counted
+    without being read (each read is a core call), so the dropped count is an
+    upper bound: it may include entries that would have been skipped as invalid.
     """
     result: List[StringRef] = []
     dropped = 0
     shortened = 0
-    for ref in _safe_list(lambda: bv.strings):
+    strings = _safe_list(lambda: bv.strings)
+    for index, ref in enumerate(strings):
+        if len(result) >= max_strings:
+            dropped = len(strings) - index
+            break
         try:
             value = ref.value
             start = ref.start
         except Exception:
             continue
         if not isinstance(value, str) or not value or not isinstance(start, int) or start < 0:
-            continue
-        if len(result) >= max_strings:
-            dropped += 1
             continue
         if len(value) > max_chars:
             shortened += 1
@@ -468,7 +474,7 @@ def collect_strings(
     if dropped:
         _note(
             notes,
-            "Binary Ninja found more than %d strings: only the first %d were scanned, %d more were not"
+            "Binary Ninja found more than %d strings: only the first %d were scanned, up to %d more were not"
             % (max_strings, max_strings, dropped),
         )
     if shortened:
@@ -695,7 +701,12 @@ def build_snapshot(
     _check(cancelled)
 
     _report(progress, "collecting strings")
-    strings = collect_strings(bv, notes=notes)
+    string_notes: List[str] = []
+    strings = collect_strings(bv, notes=string_notes)
+    if scope is not None:
+        # The caps apply to the view's string list before the scope filter; say so.
+        string_notes = [note + " (counted over the whole view's string list)" for note in string_notes]
+    notes.extend(string_notes)
     _check(cancelled)
 
     _report(progress, "collecting API references")

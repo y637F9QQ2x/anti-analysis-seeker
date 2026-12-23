@@ -362,7 +362,7 @@ def test_collect_strings_notes_its_caps(x86_sample):
     notes = []
     kept = bn_adapter.collect_strings(bv, max_strings=2, notes=notes)
     assert kept == everything[:2]
-    assert notes == ["Binary Ninja found more than 2 strings: only the first 2 were scanned, %d more were not"
+    assert notes == ["Binary Ninja found more than 2 strings: only the first 2 were scanned, up to %d more were not"
                      % (len(everything) - 2)]
     notes = []
     short = bn_adapter.collect_strings(bv, max_chars=4, notes=notes)
@@ -372,6 +372,68 @@ def test_collect_strings_notes_its_caps(x86_sample):
                      % longer]
     # Without a notes list, the caps apply all the same.
     assert bn_adapter.collect_strings(bv, max_strings=2) == kept
+
+
+def test_collect_strings_stops_reading_at_the_cap(monkeypatch):
+    """Entries past max_strings are counted, not read: each .value is a core call on a real view."""
+    reads = []
+
+    class Counted:
+        type = binaryninja.StringType.AsciiString
+
+        def __init__(self, index):
+            self.start = 0x1000 + 16 * index
+            self._index = index
+
+        @property
+        def value(self):
+            reads.append(self._index)
+            return "string%05d" % self._index
+
+    bv = binaryninja.BinaryView(b"\x00" * 16, start=0x1000)
+    monkeypatch.setattr(binaryninja.BinaryView, "strings", property(lambda self: [Counted(i) for i in range(10000)]))
+    notes = []
+    kept = bn_adapter.collect_strings(bv, max_strings=100, notes=notes)
+    assert [s.value for s in kept] == ["string%05d" % i for i in range(100)]
+    assert reads == list(range(100))
+    assert notes == ["Binary Ninja found more than 100 strings: only the first 100 were scanned, "
+                     "up to 9900 more were not"]
+    # Exactly max_strings entries: nothing dropped, no note.
+    monkeypatch.setattr(binaryninja.BinaryView, "strings", property(lambda self: [Counted(i) for i in range(100)]))
+    notes = []
+    assert len(bn_adapter.collect_strings(bv, max_strings=100, notes=notes)) == 100
+    assert notes == []
+
+
+def test_function_scan_string_notes_name_the_whole_view(x86_sample, monkeypatch):
+    bv, functions = x86_sample
+    monkeypatch.setattr(bn_adapter.collect_strings, "__defaults__", (1, bn_adapter.MAX_STRING_CHARS, None))
+    whole = bn_adapter.scan_view(bv)
+    capped = [note for note in whole.notes if note.startswith("Binary Ninja found more than 1 strings")]
+    assert len(capped) == 1 and "whole view" not in capped[0]
+    scoped = bn_adapter.scan_view(bv, function=bv.functions[0])
+    assert [note for note in scoped.notes if note.startswith("Binary Ninja found more than 1 strings")] == [
+        capped[0] + " (counted over the whole view's string list)"
+    ]
+
+
+def test_short_chunk_reads_are_noted(x86_sample, monkeypatch):
+    """A read that returns fewer bytes than the chunk leaves the rest unscanned: the note says so."""
+    bv, _functions = x86_sample
+    original = bv.read
+
+    def short_read(addr, length):
+        data = original(addr, length)
+        return data[:0x100] if addr == 0x401300 else data
+
+    monkeypatch.setattr(bv, "read", short_read)
+    regions, notes = bn_adapter.collect_code_regions(bv, chunk=0x300, overlap=0x10)
+    assert [(r.start, len(r.data)) for r in regions][:3] == [(0x401000, 0x310), (0x401300, 0x100), (0x401600, 0x310)]
+    assert notes == ["Reading code failed for 1 chunk(s) (512 byte(s), the first at 0x401400): they were not scanned"]
+    # A short read that still covers the whole chunk (only the overlap is missing) is not a gap.
+    monkeypatch.setattr(bv, "read", lambda addr, length: original(addr, length)[:0x300])
+    regions, notes = bn_adapter.collect_code_regions(bv, chunk=0x300, overlap=0x10)
+    assert notes == []
 
 
 def test_string_caps_reach_the_scan_notes(x86_sample, monkeypatch):
