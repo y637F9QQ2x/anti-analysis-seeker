@@ -26,8 +26,8 @@ All commands are in the **Plugins > Anti-Analysis Seeker** menu:
 | Export Report... | Scans and saves the report as Markdown (`.md`) or JSON (`.json`) without showing it or adding tags |
 | Remove Tags | Deletes the `Anti-Analysis` tag type and every tag that uses it |
 
-Each detection is tagged with the `Anti-Analysis` tag type: an address tag inside
-functions, a data tag elsewhere. Scanning again does not duplicate existing tags.
+By default each detection is tagged with the `Anti-Analysis` tag type: an address tag
+inside functions, a data tag elsewhere. Scanning again does not duplicate existing tags.
 
 ## Settings
 
@@ -343,8 +343,8 @@ a separate, temporary user folder, registering the settings moved values saved u
 old keys to the new keys, and the plugin's own copy worked when the aliases were left out.
 
 The fake-API tests cover the four commands and the settings, including the save dialog and
-cancelling a scan, and the headless Binary Ninja 6.0 load reaches their registration. A
-manual check of these flows in the Binary Ninja UI has not been done yet.
+cancelling a scan. A manual check of these flows in the Binary Ninja UI has not been done
+yet.
 
 ## License
 
