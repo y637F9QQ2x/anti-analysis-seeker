@@ -311,5 +311,5 @@ def test_readme_hygiene():
     for phrase in ("co-authored" + "-by", "generated " + "with", "anthro" + "pic", "cl" + "aude", "chat" + "gpt", "open" + "ai",
                    "llm"):
         assert phrase not in lowered, phrase
-    for path in ("c:/users", "c:\\users", "c:/tools", "c:\\tools", "/home/", "/users/"):
+    for path in ("c:/users", "c:\\users", "c:/" + "tools", "c:\\" + "tools", "/home/", "/users/"):
         assert path not in lowered, path

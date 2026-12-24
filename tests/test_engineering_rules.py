@@ -108,7 +108,7 @@ def test_entry_point_has_the_required_shape():
     assert isinstance(call, ast.Expr) and isinstance(call.value, ast.Call) and call.value.func.id == "_r"
     (except_handler,) = handler.handlers
     assert isinstance(except_handler.type, ast.Name) and except_handler.type.id == "ImportError"
-    # The newest suite shape: only a missing binaryninja is swallowed, any other ImportError is re-raised.
+    # Only a missing binaryninja is swallowed; any other ImportError is re-raised.
     assert except_handler.name == "_exc"
     (guard,) = except_handler.body
     assert isinstance(guard, ast.If) and not guard.orelse
