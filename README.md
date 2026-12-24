@@ -2,8 +2,8 @@
 
 Anti-Analysis Seeker is a Binary Ninja plugin that statically finds anti-debug, anti-VM
 and anti-sandbox checks in a binary and reports them grouped by category, with a severity
-and a confidence for each detection. Detections are also tagged in the view unless the
-`anti_analysis.addTags` setting is turned off.
+and a confidence for each detection. Scan Binary and Scan Current Function also tag each
+detection unless `anti_analysis.addTags` is turned off.
 
 Nothing is executed or emulated. The plugin reads the bytes, symbols, strings and
 disassembly that Binary Ninja has already produced, and it makes no network
