@@ -864,7 +864,7 @@ def test_the_candidate_limit_is_noted(asm, monkeypatch):
     assert not any(note.startswith("FS/GS reads") for note in uncapped.notes)
     monkeypatch.setattr(bn_adapter, "MAX_CANDIDATES", 2)
     capped = bn_adapter.scan_view(bv)
-    # The junk fills the candidate limit, so the real check is not followed - and the report says so.
+    # The junk fills the candidate limit, so the real check is not followed; the report says so.
     assert ("const_peb_being_debugged", 0x401106) not in hits(capped.detections)
     assert ("ins_peb_access", 0x401100) in hits(capped.detections)
     assert "FS/GS reads: more than 2 candidates in the region at 0x401000; later ones were not examined" in capped.notes
@@ -1121,7 +1121,7 @@ def test_isolated_pattern_at_a_function_edge_sees_the_bytes_outside_it(asm):
     # The int3 at 0x401008 is the first byte of a CC run: neither scan may call it isolated.
     assert by_rule(bn_adapter.scan_view(bv, int3).detections, "ins_int3") == []
     assert by_rule(bn_adapter.scan_view(bv, int3, function=function).detections, "ins_int3") == []
-    # A truly single CC right at the function's end is still reported.
+    # A lone CC right at the function's end is still reported.
     bv.write(0x401009, b"\x90" * 0x37)
     assert [d.offset for d in by_rule(bn_adapter.scan_view(bv, int3, function=function).detections, "ins_int3")] == [0x401008]
 

@@ -114,7 +114,7 @@ def _rule(
 
 
 BUILTIN_RULES: Tuple[Rule, ...] = (
-    # ----------------------------------------------------------------- API_CALL
+    # API_CALL rules
     _rule("api_is_debugger_present", "IsDebuggerPresent", _AD, _API,
           ["IsDebuggerPresent"], 4, 0.9,
           "Calls IsDebuggerPresent, which reports PEB.BeingDebugged."),
@@ -137,7 +137,7 @@ BUILTIN_RULES: Tuple[Rule, ...] = (
     _rule("api_query_performance_counter", "QueryPerformanceCounter timing", _AD, _API,
           ["QueryPerformanceCounter"], 1, 0.25,
           "High resolution timer used for timing checks; very common in benign code."),
-    # -------------------------------------------------------------- INSTRUCTION
+    # INSTRUCTION rules
     _rule("ins_rdtsc", "RDTSC/RDTSCP timing", _AD, _INS,
           ["0F 31", "0F 01 F9"], 2, 0.4,
           "Reads the time-stamp counter, the basis of timing-based debugger and VM checks."),
@@ -183,7 +183,7 @@ BUILTIN_RULES: Tuple[Rule, ...] = (
           2, 0.5,
           "Reads the PEB through FS:[30h]/GS:[60h] (directly or via the TEB), the first step of "
           "BeingDebugged/NtGlobalFlag/heap-flag checks."),
-    # ----------------------------------------------------------------- CONSTANT
+    # CONSTANT rules
     _rule("const_peb_being_debugged", "PEB.BeingDebugged check", _AD, _CON,
           [{"value": 2, "memory": True, "mnemonics": list(_READS), "same_register": True,
             "after": [{"value": 0x30, "segment": "fs", "memory": True}], "window": 24},
@@ -223,7 +223,7 @@ BUILTIN_RULES: Tuple[Rule, ...] = (
     _rule("const_thread_hide_from_debugger", "ThreadHideFromDebugger", _AD, _CON,
           _argument(0x11, _NTSIT), 5, 0.9,
           "Passes ThreadHideFromDebugger (0x11) shortly before calling NtSetInformationThread."),
-    # ------------------------------------------------------------------- STRING
+    # STRING rules
     _rule("str_virtualbox", "VirtualBox artifact string", _AV, _STR,
           ["VBox", "VirtualBox"], 3, 0.7,
           "Mentions VirtualBox drivers, services, devices or registry keys."),

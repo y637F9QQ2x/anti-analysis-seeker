@@ -19,8 +19,8 @@ The accepted pattern formats per detection type are:
     four, each with ``value``/``segment``/``memory``/``mnemonics``; the anchors
     must occur in this order before the value, consecutive items at most
     ``window`` bytes apart), ``same_register`` (bool, needs ``after``: each
-    item after the first must use the register written by the previous one -
-    as memory base for displacements, as destination for plain immediates),
+    item after the first must use the register written by the previous one,
+    as memory base for displacements and as destination for plain immediates),
     ``near_api`` (list of API names; a call to one of them must follow the
     value within ``window`` bytes), ``window`` (1-4096, default 64) and
     ``confidence``.

@@ -236,8 +236,8 @@ class ApiNameMatcher:
 
     Names are normalised first (module qualifiers, ``__imp_``/``j_``
     prefixes, ``@N`` suffixes are removed).  A name matches a pattern exactly,
-    case-insensitively, or - if enabled and the pattern is at least six
-    characters long - when the pattern is a case-insensitive substring of the
+    case-insensitively, or (if enabled and the pattern is at least six
+    characters long) when the pattern is a case-insensitive substring of the
     name.  ``string`` references only use exact and case-insensitive matching.
 
     ``match`` also removes redundant evidence: import/symbol references are

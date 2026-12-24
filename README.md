@@ -1,11 +1,19 @@
 # Anti-Analysis Seeker
 
-A Binary Ninja plugin that statically finds anti-debug, anti-VM and anti-sandbox
-checks and reports them grouped by category. Optionally, it also tags each hit.
+Anti-Analysis Seeker is a Binary Ninja plugin that statically finds anti-debug, anti-VM
+and anti-sandbox checks in a binary and reports them grouped by category, with a severity
+and a confidence for each detection. Detections are also tagged in the view unless the
+`anti_analysis.addTags` setting is turned off.
 
 Nothing is executed or emulated. The plugin reads the bytes, symbols, strings and
 disassembly that Binary Ninja has already produced, and it makes no network
 connections.
+
+## Installation
+
+Install it from the Extension Manager (**Plugins > Manage Extensions**), or clone this
+repository into the Binary Ninja user plugin folder. The folder name does not matter. The
+plugin needs nothing beyond the Python standard library.
 
 ## Commands
 
@@ -18,8 +26,8 @@ All commands are in the **Plugins > Anti-Analysis Seeker** menu:
 | Export Report... | Scans and saves the report as Markdown (`.md`) or JSON (`.json`) without showing it or adding tags |
 | Remove Tags | Deletes the `Anti-Analysis` tag type and every tag that uses it |
 
-By default each detection is tagged with the `Anti-Analysis` tag type: an address tag
-inside functions, a data tag elsewhere. Scanning again does not duplicate existing tags.
+Each detection is tagged with the `Anti-Analysis` tag type: an address tag inside
+functions, a data tag elsewhere. Scanning again does not duplicate existing tags.
 
 ## Settings
 
@@ -106,14 +114,10 @@ The argument rules ignore comparisons such as `cmp edx, 7`. They accept the `lea
 because compilers sometimes materialize a small constant that way, for example
 `lea edx, [rbx+7]` when `rbx` is known to be zero.
 
-To stay fast, the adapter doesn't disassemble the whole binary. It only disassembles
-instructions in two places:
-
-- before the calls named by these rules
-- after instructions that read an absolute FS/GS address
-
-In both cases it takes every basic block of the same function within the byte window.
-That includes branch targets, not only fall-through code.
+The adapter does not disassemble the whole binary. It decodes only the instructions before
+the calls named by these rules and after instructions that read an absolute FS/GS address.
+In both places it takes every basic block of the same function within the byte window,
+branch targets included.
 
 ### Strings (`STRING`, case-insensitive)
 
@@ -144,33 +148,32 @@ confidence is halved and the detail names the function.
 
 Known limitations:
 
-- **It is static.** Values that are computed at run time, APIs that are called through
-  registers after `GetProcAddress`, and encrypted strings are not seen.
-- **Some rules also fire on benign code.** Compilers and runtimes emit `int3`, `ud2`,
-  `cpuid`, `rdtsc` and timing APIs. These rules therefore have low severity and confidence.
-  Generic words like "Virtual" and "Sandbox" are weak indicators.
-- **Byte patterns are x86/x86-64 encodings.** On a view (or function) of another
-  architecture, the byte-pattern rules and the search for FS/GS reads are skipped, and the
-  report notes the skipped byte-pattern rules. The API and string rules work for any
-  architecture.
-- **Results depend on Binary Ninja's analysis.** With instruction alignment enabled, bytes
+- The analysis is static. Values that are computed at run time, APIs that are called
+  through registers after `GetProcAddress`, and encrypted strings are not seen.
+- Some rules also fire on benign code. Compilers and runtimes emit `int3`, `ud2`, `cpuid`,
+  `rdtsc` and timing APIs, so these rules have low severity and confidence. Generic words
+  like "Virtual" and "Sandbox" are weak indicators.
+- Byte patterns are x86/x86-64 encodings. On a view (or function) of another architecture,
+  the byte-pattern rules and the search for FS/GS reads are skipped, and the report notes
+  the skipped byte-pattern rules. The API and string rules work for any architecture.
+- Results depend on Binary Ninja's analysis. With instruction alignment enabled, bytes
   outside analyzed functions are not reported. A binary without any analyzed functions is
   scanned without the alignment check, and the report says so.
-- **Reported detections are capped.** Each rule reports at most `anti_analysis.maxPerRule`
-  detections (default 200, lowest addresses kept) and the report at most
-  `anti_analysis.maxDetections` (default 5000, most severe kept). The report notes how many
-  detections of each rule the limits omitted, and the total.
-- **Strings are capped.** At most 500,000 strings of Binary Ninja's string list are scanned,
-  and only the first 4,096 characters of each. The report notes how many strings either cap
-  dropped or shortened.
-- **The work per scan is capped.** Code is read in chunks of 64 MiB. In each chunk, a byte
-  pattern examines at most 100,000 raw matches and a rule reports at most 10,000 matches;
-  the FS/GS read search examines at most 100,000 candidates per chunk and follows at most
-  20,000 aligned reads in total. When a cap is hit, the report notes it, because checks
-  after that point may be missed. A chunk that Binary Ninja cannot read is not scanned
-  either, and the report notes it.
-- **Every note is also logged.** Each cap, failed read or fallback named in the report is
-  written to the Binary Ninja log at warning level as well.
+
+Each rule reports at most `anti_analysis.maxPerRule` detections (default 200, lowest
+addresses kept) and the report at most `anti_analysis.maxDetections` (default 5000, most
+severe kept). The report notes how many detections of each rule the limits omitted, and
+the total. At most 500,000 strings of Binary Ninja's string list are scanned, and only the
+first 4,096 characters of each; the report notes how many strings either cap dropped or
+shortened.
+
+The work per scan is capped as well. Code is read in chunks of 64 MiB. In each chunk, a
+byte pattern examines at most 100,000 raw matches and a rule reports at most 10,000
+matches; the FS/GS read search examines at most 100,000 candidates per chunk and follows
+at most 20,000 aligned reads in total. When a cap is hit, the report notes it, because
+checks after that point may be missed. A chunk that Binary Ninja cannot read is not
+scanned either, and the report notes it. Each cap, failed read or fallback named in the
+report is also written to the Binary Ninja log at warning level.
 
 ## Custom rules
 
@@ -214,8 +217,8 @@ continues with the built-in rules.
 
 Pattern formats:
 
-- **`API_CALL`**: an API name string.
-- **`INSTRUCTION`**: a hex pattern string, or `{"hex": "...", "isolated": true, "confidence": 0.5}`.
+- `API_CALL`: an API name string.
+- `INSTRUCTION`: a hex pattern string, or `{"hex": "...", "isolated": true, "confidence": 0.5}`.
   The syntax is a small subset of [YARA](https://github.com/VirusTotal/yara)'s hex strings,
   implemented from YARA's public documentation:
   - `0F` is a byte.
@@ -227,7 +230,7 @@ Pattern formats:
   alternative that matches. Neither choice is retried, which keeps matching linear in the
   input size. `isolated` (literal patterns only) ignores matches that are directly next to
   the same bytes.
-- **`CONSTANT`**: an integer, or an object with `value` and optional constraints:
+- `CONSTANT`: an integer, or an object with `value` and optional constraints:
   - `segment` (`"fs"`, `"gs"`, ...)
   - `memory` (true for displacements)
   - `mnemonics`
@@ -240,7 +243,7 @@ Pattern formats:
     call site or FS/GS read are disassembled, and the report notes when the windows of the
     CONSTANT rules need more than that.
   - `confidence`
-- **`STRING`**: a string (case-insensitive substring), or
+- `STRING`: a string (case-insensitive substring), or
   `{"text": "...", "word": true, "case_sensitive": false, "exclude": ["..."], "confidence": 0.5}`.
 
 ## JSON report format
@@ -259,12 +262,6 @@ Pattern formats:
   - `severity`, `confidence`
   - `source`: `bytes`, `call`, `import`, `symbol`, `string` or `immediate`
   - `detail`
-
-## Installation
-
-Install via the Extension Manager (**Plugins > Manage Extensions**) once the plugin is
-listed there, or clone this repository into the Binary Ninja user plugin folder. The folder
-name does not matter. There are no dependencies beyond the Python standard library.
 
 ## Prior art
 
@@ -328,37 +325,26 @@ Optional, machine-dependent checks:
 | `BN_PYTHON_DIR` | The `python` directory of a Binary Ninja installation, for `tests/test_bn_api_conformance.py`. Without it the usual install locations are searched, and the test is skipped when none is found. |
 | `capstone` (Python package) | When installed, `tests/test_core_x86.py` cross-checks the FS/GS decoder against it. |
 
-What has been verified:
+The tests run the adapter and the commands against the fake `binaryninja` module. They
+include known-answer and near-miss tests for every rule, a golden Markdown and JSON report,
+JSON rule-schema tests, seeded fuzz tests (2000+ iterations per parser and matcher) and a
+reference-model comparison for the hex pattern matcher. Every test fixture is synthetic,
+written for these tests. `tests/test_bn_api_conformance.py` parses an installed Binary
+Ninja's Python API without importing it and checks that every API member the plugin uses
+exists with the expected parameters and that the fake's enum values match.
 
-- **Fake API:** the suite runs the adapter and the commands against a fake `binaryninja`
-  module. It contains:
-  - known-answer and near-miss tests for every rule
-  - a golden Markdown and JSON report
-  - JSON rule-schema tests
-  - seeded fuzz tests (2000+ iterations per parser and matcher)
-  - a reference-model comparison for the hex pattern matcher
-  - a cross-check of the FS/GS decoder against capstone, when capstone is installed
-- **Real API:** `tests/test_bn_api_conformance.py` parses an installed Binary Ninja's
-  Python API without importing it. It checks that every API member the plugin uses exists
-  with the expected parameters and that the fake's enum values match. It is skipped when
-  Binary Ninja is not installed.
-- **Real code:** during development the core rules were also run on real Windows DLLs. A
-  pefile/capstone stand-in for Binary Ninja was used; that harness is not part of this
-  repository. This is what led to the register checks, the `lea` argument form and the
-  branch-target handling described above. Nothing from those DLLs is included: every test
-  fixture is synthetic, written for these tests.
-- **Python versions:** the suite passes on Python 3.10, 3.11, 3.12, 3.13 (the version
-  bundled with Binary Ninja 6.0) and 3.14. Python 3.10 syntax compatibility is also
-  checked statically.
-- **Real Binary Ninja load:** a headless import check with the Binary Ninja 6.0 Python API
-  loads the plugin and reaches the registration of its settings and commands.
-- **Settings upgrade:** with the Binary Ninja 6.0 core and a separate, temporary user
-  folder, registering the settings moved values saved under the old keys to the new keys,
-  and the plugin's own copy worked when the aliases were left out.
-- **Interactive UI:** the fake-API tests cover the four commands and the settings,
-  including the save dialog and cancelling a scan, and the headless Binary Ninja 6.0 load
-  reaches their registration. A manual check of these flows in the Binary Ninja UI has not
-  been done yet.
+CI runs the tests on Ubuntu and Windows with Python 3.10, 3.11, 3.12 and 3.13 (the version
+bundled with Binary Ninja 6.0). Outside CI they also pass on Python 3.14. Python 3.10
+syntax compatibility is checked statically by `ast.parse` with `feature_version=(3, 10)`.
+
+Against Binary Ninja 6.0 itself, a headless import with its Python API loads the plugin and
+reaches the registration of its settings and commands. With the Binary Ninja 6.0 core and
+a separate, temporary user folder, registering the settings moved values saved under the
+old keys to the new keys, and the plugin's own copy worked when the aliases were left out.
+
+The fake-API tests cover the four commands and the settings, including the save dialog and
+cancelling a scan, and the headless Binary Ninja 6.0 load reaches their registration. A
+manual check of these flows in the Binary Ninja UI has not been done yet.
 
 ## License
 
